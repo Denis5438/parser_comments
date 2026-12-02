@@ -609,6 +609,14 @@ export function createBot(): Bot {
 
       if (errorCode === 29 || errorCode === 'RATE_LIMIT' || error?.message?.includes('Rate limit reached')) {
         errorMessage = '⚠️ <b>Лимит запросов к VK API исчерпан</b> на сегодня. Платформа VK временно ограничивает выгрузку. Пожалуйста, повторите сбор завтра.';
+      } else if (
+        error?.response?.status === 429 ||
+        error?.status === 429 ||
+        error?.message?.includes('429')
+      ) {
+        errorMessage =
+          '⏳ <b>YouTube временно ограничил запросы с IP-адреса сервера (ошибка 429).</b>\n\n' +
+          'Попробуйте запустить сбор через 1–2 минуты. Для постоянной работы без ограничений на сервере добавьте бесплатный ключ <code>YOUTUBE_API_KEY</code> в переменные окружения Render.';
       } else if (errorCode === 15 || errorCode === 'ACCESS_DENIED') {
         errorMessage = '🔒 <b>Ошибка доступа</b>: запись или сообщество закрыто, либо доступ к комментариям ограничен.';
       } else if (errorCode === 212 || errorCode === 'ACCESS_TO_COMMENTS_DENIED') {

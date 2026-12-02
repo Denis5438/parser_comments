@@ -151,4 +151,53 @@ assert.strictEqual(resBoundary.duplicates.length, 1, '"колесо" не дол
 assert.strictEqual(resBoundary.duplicates[0].userId, 'b_1', 'Пользователь "Колесо" должен быть исключен');
 console.log('✅ ТЕСТ 4 пройден: подстрока "колесо" не совпадает со словом "лес" благодаря Unicode word boundaries');
 
+// -------------------------------------------------------------
+// ТЕСТ 5: Эквивалентность межсловных дефисов/тире ("Иван-поле" == "Иван поле")
+// -------------------------------------------------------------
+console.log('\n--- ТЕСТ 5: Межсловные дефисы и переносы строк ("Иван-поле" <-> "Иван поле") ---');
+
+assert.strictEqual(deduplicator.cleanText('Иван-поле!'), 'иван поле');
+assert.strictEqual(deduplicator.cleanText('Иван — Поле'), 'иван поле');
+
+const hyphenComments: RawComment[] = [
+  {
+    userId: 'h_1',
+    username: 'UserHyphen',
+    profileUrl: 'https://youtube.com/@h1',
+    commentText: 'Иван-поле',
+    createdAt: new Date('2026-12-02T10:00:00Z'),
+  },
+  {
+    userId: 'h_2',
+    username: 'UserSpace',
+    profileUrl: 'https://youtube.com/@h2',
+    commentText: 'Благодарю.\nИван-поле.',
+    createdAt: new Date('2026-12-02T10:01:00Z'),
+  },
+  {
+    userId: 'h_3',
+    username: 'UserNewline',
+    profileUrl: 'https://youtube.com/@h3',
+    commentText: 'Спасибо! Иван\nПоле',
+    createdAt: new Date('2026-12-02T10:02:00Z'),
+  },
+];
+
+const resHyphenExact = deduplicator.processComments(hyphenComments, 'first_wins', false, ['Иван поле'], 'exact');
+assert.strictEqual(resHyphenExact.participants.length, 1, 'В строгом режиме "Иван-поле" должен совпадать с "Иван поле"');
+
+const resHyphenContains = deduplicator.processComments(hyphenComments, 'first_wins', false, ['Иван поле'], 'contains');
+assert.strictEqual(resHyphenContains.participants.length, 3, 'В режиме contains должны пройти и "Иван-поле", и "Иван\\nПоле"');
+
+const resHyphenReverse = deduplicator.processComments(
+  [{ userId: 'h_4', username: 'Reverse', profileUrl: 'https://youtube.com/@h4', commentText: 'Отлично, Иван поле!', createdAt: new Date() }],
+  'first_wins',
+  false,
+  ['иван-поле'],
+  'contains'
+);
+assert.strictEqual(resHyphenReverse.participants.length, 1, 'Ключевое слово "иван-поле" должно находить "Иван поле"');
+
+console.log('✅ ТЕСТ 5 пройден: дефисы, тире и переносы строк внутри фраз корректно сопоставляются');
+
 console.log('\n🎉 ВСЕ ТЕСТЫ DeduplicationService УСПЕШНО ПРОЙДЕНЫ!');

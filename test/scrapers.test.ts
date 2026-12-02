@@ -53,11 +53,89 @@ console.log('✅ Тест 1 пройден: Instagram shortcode парсер к�
 // =========================================================================
 console.log('\n--- Тест 2: YouTube Video ID & Date Parser (Defect 1.5) ---');
 
-// Тесты парсинга URL YouTube: watch?v=, youtu.be/, /shorts/, embed/
+// Тесты парсинга URL YouTube: watch?v=, youtu.be/, /shorts/, live/, embed/
 assert.strictEqual(youtubeScraper.extractVideoId('https://www.youtube.com/watch?v=dQw4w9WgXcQ'), 'dQw4w9WgXcQ');
 assert.strictEqual(youtubeScraper.extractVideoId('https://youtu.be/dQw4w9WgXcQ'), 'dQw4w9WgXcQ');
-assert.strictEqual(youtubeScraper.extractVideoId('https://www.youtube.com/shorts/dQw4w9WgXcQ'), 'dQw4w9WgXcQ');
+assert.strictEqual(youtubeScraper.extractVideoId('https://youtu.be/wieGWjd8mQM?is=wUw8ESEEu8PGPkcK'), 'wieGWjd8mQM');
+assert.strictEqual(youtubeScraper.extractVideoId('https://youtu.be/wieGWjd8mQM/'), 'wieGWjd8mQM');
+assert.strictEqual(youtubeScraper.extractVideoId('https://www.youtube.com/shorts/dQw4w9WgXcQ/'), 'dQw4w9WgXcQ');
 assert.strictEqual(youtubeScraper.extractVideoId('https://www.youtube.com/live/dQw4w9WgXcQ'), 'dQw4w9WgXcQ');
+assert.strictEqual(youtubeScraper.extractVideoId('https://www.youtube.com/embed/dQw4w9WgXcQ'), 'dQw4w9WgXcQ');
+
+// Тест извлечения токена строго из comments-section (игнорируя рекомендации)
+const mockInitialData = {
+  contents: {
+    twoColumnWatchNextResults: {
+      results: {
+        results: {
+          contents: [
+            { itemSectionRenderer: { targetId: 'related', contents: [{ continuationItemRenderer: { continuationEndpoint: { continuationCommand: { token: 'WRONG_RELATED_TOKEN' } } } }] } },
+            { itemSectionRenderer: { targetId: 'comments-section', contents: [{ continuationItemRenderer: { continuationEndpoint: { continuationCommand: { token: 'CORRECT_COMMENTS_TOKEN' } } } }] } },
+          ],
+        },
+      },
+    },
+  },
+};
+const parsedTokenResult = youtubeScraper.extractCommentsTokenFromInitialData(mockInitialData);
+assert.strictEqual(parsedTokenResult.token, 'CORRECT_COMMENTS_TOKEN', 'Должен извлекаться токен именно из comments-section');
+assert.strictEqual(parsedTokenResult.commentsDisabled, false);
+
+// Тест парсинга современной схемы commentViewModel + frameworkUpdates.entityBatchUpdate.mutations
+const mutMap = new Map<string, any>();
+const mockWebResponse = {
+  frameworkUpdates: {
+    entityBatchUpdate: {
+      mutations: [
+        {
+          entityKey: 'key_top_1',
+          payload: {
+            commentEntityPayload: {
+              properties: {
+                commentId: 'c_1',
+                content: { content: 'Иван-поле!' },
+                publishedTime: '2 часа назад',
+              },
+              author: {
+                displayName: '@tester',
+                channelId: 'UC_TEST_1',
+                channelCommand: { innertubeCommand: { browseEndpoint: { canonicalBaseUrl: '/@tester' } } },
+              },
+            },
+          },
+        },
+      ],
+    },
+  },
+  onResponseReceivedEndpoints: [
+    {
+      reloadContinuationItemsCommand: {
+        continuationItems: [
+          {
+            commentThreadRenderer: {
+              commentViewModel: { commentViewModel: { commentKey: 'key_top_1' } },
+              replies: {
+                commentRepliesRenderer: {
+                  contents: [
+                    { continuationItemRenderer: { continuationEndpoint: { continuationCommand: { token: 'REPLY_CONT_1' } } } },
+                  ],
+                },
+              },
+            },
+          },
+          { continuationItemRenderer: { continuationEndpoint: { continuationCommand: { token: 'NEXT_PAGE_1' } } } },
+        ],
+      },
+    },
+  ],
+};
+const parsedWebPage = youtubeScraper.parseInnertubePage(mockWebResponse, mutMap);
+assert.strictEqual(parsedWebPage.threads.length, 1, 'Должен распарсить commentViewModel через mutations');
+assert.strictEqual(parsedWebPage.threads[0].comment.commentText, 'Иван-поле!');
+assert.strictEqual(parsedWebPage.threads[0].comment.username, '@tester');
+assert.strictEqual(parsedWebPage.threads[0].comment.profileUrl, 'https://www.youtube.com/@tester');
+assert.strictEqual(parsedWebPage.threads[0].replyContinuation, 'REPLY_CONT_1');
+assert.strictEqual(parsedWebPage.nextContinuation, 'NEXT_PAGE_1');
 
 // Тесты parseCommentDate
 // 1) Точный timestamp в микросекундах (timestampUsec)

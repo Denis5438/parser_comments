@@ -9,12 +9,22 @@ import {
 
 export class DeduplicationService {
   /**
+   * Заменяет межсловные дефисы и тире на пробел ("Иван-поле" -> "Иван поле")
+   * и схлопывает множественные пробелы/переносы строк
+   */
+  private normalizeInterWordSeparators(text: string): string {
+    return text
+      .replace(/(?<=[\p{L}\p{N}])\s*[-–—\u2212]+\s*(?=[\p{L}\p{N}])/gu, ' ')
+      .replace(/\s+/g, ' ');
+  }
+
+  /**
    * Очищает строку от концевых и начальных знаков препинания, кавычек, многоточий и пробелов
    * Поддерживает Unicode нормализацию (NFC) и замену буквы ё -> е (Defect 4.1 & 4.2)
    */
   public cleanText(text: string): string {
     if (!text || typeof text !== 'string') return '';
-    return text
+    const trimmed = text
       .normalize('NFC')
       .replace(/ё/g, 'е')
       .replace(/Ё/g, 'е')
@@ -23,22 +33,21 @@ export class DeduplicationService {
       .replace(
         /^[\s!?,.:;«»"“”‘’'—–\-\u2212…/\\()\[\]{}#*~`]+|[\s!?,.:;«»"“”‘’'—–\-\u2212…/\\()\[\]{}#*~`]+$/gu,
         ''
-      )
-      .replace(/\s+/g, ' ')
-      .toLowerCase();
+      );
+    return this.normalizeInterWordSeparators(trimmed).toLowerCase();
   }
 
   /**
-   * Нормализует произвольный текст комментария для поиска (NFC, ё -> е, lowercase)
+   * Нормализует произвольный текст комментария для поиска (NFC, ё -> е, межсловные дефисы -> пробел, lowercase)
    */
   private normalizeForSearch(text: string): string {
     if (!text || typeof text !== 'string') return '';
-    return text
+    const base = text
       .normalize('NFC')
       .replace(/ё/g, 'е')
       .replace(/Ё/g, 'е')
-      .replace(/[\u200B-\u200D\uFEFF]/g, '')
-      .toLowerCase();
+      .replace(/[\u200B-\u200D\uFEFF]/g, '');
+    return this.normalizeInterWordSeparators(base).toLowerCase();
   }
 
   /**
