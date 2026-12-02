@@ -200,4 +200,65 @@ assert.strictEqual(resHyphenReverse.participants.length, 1, 'Ключевое с
 
 console.log('✅ ТЕСТ 5 пройден: дефисы, тире и переносы строк внутри фраз корректно сопоставляются');
 
+// -------------------------------------------------------------
+// ТЕСТ 6: DD-1..DD-4 (дисквалификация только по eligible, спецсимволы, ZWJ эмодзи, порядок номеров)
+// -------------------------------------------------------------
+console.log('\n--- ТЕСТ 6: DD-1..DD-4 (фильтрация, эмодзи и хронологическая нумерация) ---');
+
+// DD-1: 1 оффтоп-коммент (раньше) + 1 валидный коммент ("Участвую") — НЕ должен дисквалифицироваться!
+const dd1Comments: RawComment[] = [
+  {
+    userId: 'u_offtopic_plus_valid',
+    username: 'Алиса',
+    profileUrl: 'https://vk.com/alice',
+    commentText: 'Крутой ролик!', // Не содержит слово, время 10:00
+    createdAt: new Date('2026-12-01T10:00:00Z'),
+  },
+  {
+    userId: 'u_valid_earlier',
+    username: 'Борис',
+    profileUrl: 'https://vk.com/boris',
+    commentText: 'Участвую', // Содержит слово, время 10:05
+    createdAt: new Date('2026-12-01T10:05:00Z'),
+  },
+  {
+    userId: 'u_offtopic_plus_valid',
+    username: 'Алиса',
+    profileUrl: 'https://vk.com/alice',
+    commentText: 'Участвую', // Содержит слово, время 10:10
+    createdAt: new Date('2026-12-01T10:10:00Z'),
+  },
+];
+
+const resDD1Disq = deduplicator.processComments(dd1Comments, 'disqualify', false, ['Участвую'], 'exact');
+assert.strictEqual(resDD1Disq.participants.length, 2, 'Алиса не должна дисквалифицироваться за коммент без кодового слова');
+assert.strictEqual(resDD1Disq.duplicates.length, 0, 'У Алисы только 1 подходящий комментарий');
+// DD-4: Борис (10:05) должен получить №1, а Алиса (первый валидный в 10:10) — №2!
+assert.strictEqual(resDD1Disq.participants[0].username, 'Борис');
+assert.strictEqual(resDD1Disq.participants[0].number, 1);
+assert.strictEqual(resDD1Disq.participants[1].username, 'Алиса');
+assert.strictEqual(resDD1Disq.participants[1].number, 2);
+
+// DD-2: Ключевые слова из одних знаков ("---", "#") не должны молча отключать фильтр
+const symbolComments: RawComment[] = [
+  { userId: 's1', username: 'U1', profileUrl: '', commentText: '---', createdAt: new Date('2026-12-01T10:00:00Z') },
+  { userId: 's2', username: 'U2', profileUrl: '', commentText: 'просто текст', createdAt: new Date('2026-12-01T10:01:00Z') },
+];
+const resSym = deduplicator.processComments(symbolComments, 'first_wins', false, ['---'], 'exact');
+assert.strictEqual(resSym.participants.length, 1, 'Фильтр "---" должен оставить только "---"');
+assert.strictEqual(resSym.duplicates.length, 1);
+
+// DD-3: Составное эмодзи с ZWJ (\u200D) не должно разрываться
+assert.ok(deduplicator.cleanText('👨‍👩‍👧 Иван-поле!').includes('👨‍👩‍👧'), 'ZWJ-эмодзи должно сохраняться');
+
+// DD-4: Безопасная сортировка при Invalid Date
+const nanDateComments: RawComment[] = [
+  { userId: 'n1', username: 'BadDate', profileUrl: '', commentText: 'ок', createdAt: new Date('invalid') },
+  { userId: 'n2', username: 'GoodDate', profileUrl: '', commentText: 'ок', createdAt: new Date('2026-12-01T10:00:00Z') },
+];
+const resNaN = deduplicator.processComments(nanDateComments, 'first_wins');
+assert.strictEqual(resNaN.participants[0].username, 'GoodDate', 'Корректная дата должна идти раньше Invalid Date');
+
+console.log('✅ ТЕСТ 6 пройден: DD-1..DD-4 работают безупречно');
+
 console.log('\n🎉 ВСЕ ТЕСТЫ DeduplicationService УСПЕШНО ПРОЙДЕНЫ!');

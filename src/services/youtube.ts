@@ -3,7 +3,75 @@ import { google } from 'googleapis';
 import { RawComment, ScrapingOptions } from '../types.js';
 import { config } from '../config.js';
 
-export function parseCommentDate(timestampUsec?: string, publishedTimeText?: string): Date {
+function resolveRelativeUnitMs(unit: string): number {
+  // Check month prefixes ('мес', 'mo', 'month') BEFORE 'm' / 'min' so 'm' never shadows 'mo'
+  if (unit.startsWith('мес') || unit.startsWith('mo')) {
+    return 30 * 86400 * 1000;
+  }
+  if (unit.startsWith('мин') || unit.startsWith('min') || unit === 'm') {
+    return 60 * 1000;
+  }
+  if (unit.startsWith('сек') || unit.startsWith('sec') || unit === 's') {
+    return 1000;
+  }
+  if (
+    unit.startsWith('час') ||
+    unit.startsWith('hour') ||
+    unit.startsWith('hr') ||
+    unit === 'ч' ||
+    unit === 'h'
+  ) {
+    return 3600 * 1000;
+  }
+  if (
+    unit.startsWith('дн') ||
+    unit.startsWith('ден') ||
+    unit.startsWith('дня') ||
+    unit.startsWith('дне') ||
+    unit.startsWith('day') ||
+    unit === 'д' ||
+    unit === 'd'
+  ) {
+    return 86400 * 1000;
+  }
+  if (
+    unit.startsWith('нед') ||
+    unit.startsWith('week') ||
+    unit.startsWith('wk') ||
+    unit === 'н' ||
+    unit === 'w'
+  ) {
+    return 7 * 86400 * 1000;
+  }
+  if (
+    unit.startsWith('год') ||
+    unit.startsWith('лет') ||
+    unit.startsWith('year') ||
+    unit.startsWith('yr') ||
+    unit === 'г' ||
+    unit === 'л' ||
+    unit === 'y'
+  ) {
+    return 365 * 86400 * 1000;
+  }
+  return 0;
+}
+
+const SINGULAR_RELATIVE_PATTERNS: Array<[RegExp, number]> = [
+  [/(?:^|\s)(?:секунду(?:\s+назад)?|a\s+second\s+ago)(?:\s|$)/i, 1000],
+  [/(?:^|\s)(?:минуту(?:\s+назад)?|a\s+minute\s+ago)(?:\s|$)/i, 60 * 1000],
+  [/(?:^|\s)(?:час\s+назад|an\s+hour\s+ago)(?:\s|$)/i, 3600 * 1000],
+  [/(?:^|\s)(?:день\s+назад|a\s+day\s+ago)(?:\s|$)/i, 86400 * 1000],
+  [/(?:^|\s)(?:неделю(?:\s+назад)?|a\s+week\s+ago)(?:\s|$)/i, 7 * 86400 * 1000],
+  [/(?:^|\s)(?:месяц\s+назад|a\s+month\s+ago)(?:\s|$)/i, 30 * 86400 * 1000],
+  [/(?:^|\s)(?:год\s+назад|a\s+year\s+ago)(?:\s|$)/i, 365 * 86400 * 1000],
+];
+
+export function parseCommentDate(
+  timestampUsec?: string,
+  publishedTimeText?: string,
+  baseNow: number = Date.now()
+): Date {
   if (timestampUsec) {
     const ms = Math.floor(parseInt(timestampUsec, 10) / 1000);
     if (!isNaN(ms) && ms > 0) {
@@ -11,29 +79,61 @@ export function parseCommentDate(timestampUsec?: string, publishedTimeText?: str
     }
   }
   if (!publishedTimeText) {
-    return new Date();
+    return new Date(baseNow);
   }
-  const lower = publishedTimeText.toLowerCase().trim();
-  const match = lower.match(/(\d+)\s*([а-яa-z]+)/);
-  if (match) {
-    const num = parseInt(match[1], 10);
-    const unit = match[2];
-    const now = Date.now();
-    let diffMs = 0;
-    if (unit.startsWith('сек') || unit.startsWith('sec')) diffMs = num * 1000;
-    else if (unit.startsWith('мин') || unit.startsWith('min')) diffMs = num * 60 * 1000;
-    else if (unit.startsWith('час') || unit.startsWith('hour') || unit.startsWith('hr')) diffMs = num * 3600 * 1000;
-    else if (unit.startsWith('ден') || unit.startsWith('дня') || unit.startsWith('дне') || unit.startsWith('day')) diffMs = num * 86400 * 1000;
-    else if (unit.startsWith('нед') || unit.startsWith('week')) diffMs = num * 7 * 86400 * 1000;
-    else if (unit.startsWith('мес') || unit.startsWith('month')) diffMs = num * 30 * 86400 * 1000;
-    else if (unit.startsWith('год') || unit.startsWith('лет') || unit.startsWith('year') || unit.startsWith('yr')) diffMs = num * 365 * 86400 * 1000;
 
-    if (diffMs > 0) {
-      return new Date(now - diffMs);
+  const clean = publishedTimeText
+    .toLowerCase()
+    .replace(/\((изменено|edited)\)/gi, '')
+    .trim();
+
+  if (!clean) {
+    return new Date(baseNow);
+  }
+
+  const numMatch = clean.match(/(\d+)\s*([а-яёa-z]+)/i);
+  if (numMatch) {
+    const num = parseInt(numMatch[1], 10);
+    const unit = numMatch[2].toLowerCase();
+    const unitMs = resolveRelativeUnitMs(unit);
+    if (unitMs > 0 && !isNaN(num)) {
+      return new Date(baseNow - num * unitMs);
     }
   }
-  return new Date();
+
+  if (
+    clean.includes('только что') ||
+    clean.includes('just now') ||
+    clean.includes('seconds ago') ||
+    clean.includes('секунды назад') ||
+    clean.includes('несколько секунд назад')
+  ) {
+    return new Date(baseNow);
+  }
+
+  for (const [pattern, diffMs] of SINGULAR_RELATIVE_PATTERNS) {
+    if (pattern.test(clean)) {
+      return new Date(baseNow - diffMs);
+    }
+  }
+
+  return new Date(baseNow);
 }
+
+interface InnertubeClientConfig {
+  clientName: 'WEB' | 'MWEB';
+  clientVersion: string;
+  headers: Record<string, string>;
+}
+
+const NON_RETRYABLE_GOOGLE_REASONS = new Set([
+  'commentsDisabled',
+  'keyInvalid',
+  'accessNotConfigured',
+  'ipRefererBlocked',
+  'quotaExceeded',
+  'dailyLimitExceeded',
+]);
 
 export class YouTubeScraper {
   private readonly defaultApiKey = 'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8';
@@ -63,24 +163,67 @@ export class YouTubeScraper {
     'Content-Type': 'application/json',
   };
 
+  private readonly clientConfigs: InnertubeClientConfig[] = [
+    { clientName: 'WEB', clientVersion: '2.20241120.01.00', headers: this.webApiHeaders },
+    { clientName: 'MWEB', clientVersion: '2.20260101.01.00', headers: this.mwebHeaders },
+  ];
+
+  private isAllowedYouTubeHost(hostname: string): boolean {
+    const host = hostname.toLowerCase();
+    return (
+      host === 'youtu.be' ||
+      host === 'youtube.com' ||
+      host.endsWith('.youtube.com') ||
+      host === 'youtube-nocookie.com' ||
+      host.endsWith('.youtube-nocookie.com')
+    );
+  }
+
   /**
    * Извлекает videoId из различных форматов ссылок YouTube
    */
   public extractVideoId(url: string): string | null {
+    return this.extractVideoIdInternal(url, true);
+  }
+
+  private extractVideoIdInternal(url: string, allowAttribution: boolean): string | null {
     try {
-      const parsed = new URL(url);
-      if (parsed.hostname.includes('youtu.be')) {
-        const id = parsed.pathname.slice(1).split('/')[0].split('?')[0];
-        return id || null;
+      const parsed = new URL(url.trim());
+      if (!this.isAllowedYouTubeHost(parsed.hostname)) {
+        return null;
       }
+
+      const host = parsed.hostname.toLowerCase();
+
+      if (allowAttribution && parsed.pathname.startsWith('/attribution_link')) {
+        const uParam = parsed.searchParams.get('u');
+        if (uParam) {
+          const innerUrl =
+            uParam.startsWith('http://') || uParam.startsWith('https://')
+              ? uParam
+              : `https://www.youtube.com${uParam.startsWith('/') ? '' : '/'}${uParam}`;
+          return this.extractVideoIdInternal(innerUrl, false);
+        }
+        return null;
+      }
+
+      if (host === 'youtu.be') {
+        const firstSeg = parsed.pathname.replace(/^\/+/, '').split('/')[0];
+        if (firstSeg && firstSeg !== 'watch') {
+          return firstSeg;
+        }
+        return parsed.searchParams.get('v') || null;
+      }
+
       for (const prefix of ['/shorts/', '/live/', '/embed/', '/v/']) {
         if (parsed.pathname.includes(prefix)) {
           const part = parsed.pathname.split(prefix)[1];
-          const id = part?.split('/')[0].split('?')[0];
-          return id || null;
+          const id = part?.split('/')[0];
+          if (id) return id;
         }
       }
-      return parsed.searchParams.get('v');
+
+      return parsed.searchParams.get('v') || null;
     } catch {
       return null;
     }
@@ -104,6 +247,56 @@ export class YouTubeScraper {
       code === 'EAI_AGAIN' ||
       code === 'ENOTFOUND'
     );
+  }
+
+  private extractGoogleApiErrorReason(err: any): string | undefined {
+    return (
+      err?.errors?.[0]?.reason ||
+      err?.response?.data?.error?.errors?.[0]?.reason ||
+      err?.cause?.errors?.[0]?.reason ||
+      undefined
+    );
+  }
+
+  private formatOfficialApiFatalError(err: any): Error | null {
+    const reason = this.extractGoogleApiErrorReason(err);
+    const detailsReason = err?.response?.data?.error?.details?.[0]?.reason;
+    const msg = String(err?.message || '');
+
+    if (err?.isCommentsDisabled || reason === 'commentsDisabled') {
+      return new Error('Комментарии к этому видео отключены автором.');
+    }
+    if (reason === 'keyInvalid' || detailsReason === 'API_KEY_INVALID' || msg.includes('API key not valid')) {
+      return new Error(
+        'Указанный YOUTUBE_API_KEY недействителен. Проверьте правильность API-ключа YouTube Data API v3.'
+      );
+    }
+    if (reason === 'accessNotConfigured' || detailsReason === 'SERVICE_DISABLED') {
+      return new Error(
+        'YouTube Data API v3 не включён для указанного YOUTUBE_API_KEY в Google Cloud Console.'
+      );
+    }
+    if (
+      reason === 'ipRefererBlocked' ||
+      detailsReason === 'API_KEY_HTTP_REFERRER_BLOCKED' ||
+      detailsReason === 'API_KEY_IP_ADDRESS_BLOCKED'
+    ) {
+      return new Error(
+        'Доступ по YOUTUBE_API_KEY заблокирован ограничениями IP-адреса или HTTP Referer в настройках Google Cloud.'
+      );
+    }
+    if (reason === 'quotaExceeded' || reason === 'dailyLimitExceeded') {
+      return new Error(
+        'Дневная квота YouTube Data API v3 для YOUTUBE_API_KEY исчерпана. Попробуйте завтра или обновите ключ.'
+      );
+    }
+    if (reason === 'rateLimitExceeded') {
+      return new Error(
+        'Превышен лимит частоты запросов для YOUTUBE_API_KEY (rateLimitExceeded). Повторите попытку позже.'
+      );
+    }
+
+    return null;
   }
 
   /**
@@ -153,6 +346,49 @@ export class YouTubeScraper {
             return { token: null, commentsDisabled: true };
           }
         }
+      }
+    }
+
+    return { token: null, commentsDisabled: false };
+  }
+
+  private async resolveDirectNextEntry(
+    videoId: string,
+    client: InnertubeClientConfig,
+    innertubeKey: string = this.defaultApiKey
+  ): Promise<{ token: string | null; commentsDisabled: boolean }> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const res = await axios.post(
+          `https://www.youtube.com/youtubei/v1/next?key=${innertubeKey}`,
+          {
+            context: {
+              client: {
+                clientName: client.clientName,
+                clientVersion: client.clientVersion,
+                hl: 'ru',
+                gl: 'RU',
+              },
+            },
+            videoId,
+          },
+          {
+            headers: client.headers,
+            timeout: 15000,
+          }
+        );
+
+        return this.extractCommentsTokenFromInitialData(res.data);
+      } catch (err: any) {
+        if (this.isRetryableNetworkOrRateError(err) && attempt < 2) {
+          const delay = 1500 * Math.pow(2, attempt) + Math.floor(Math.random() * 400);
+          console.warn(
+            `[YouTube] Прямой /next (${client.clientName}) вернул ошибку (${err?.message || err}). Повтор через ${delay}мс...`
+          );
+          await new Promise((r) => setTimeout(r, delay));
+          continue;
+        }
+        throw err;
       }
     }
 
@@ -220,54 +456,18 @@ export class YouTubeScraper {
     }
 
     // Попытка 2 (Direct /next Fallback): обходит GET /watch HTML, снижая риск 429 и consent-заглушек
-    const clientCandidates = [
-      { clientName: 'WEB', clientVersion: '2.20241120.01.00', headers: this.webApiHeaders },
-      { clientName: 'MWEB', clientVersion: '2.20260101.01.00', headers: this.mwebHeaders },
-    ];
-
-    for (const client of clientCandidates) {
-      for (let attempt = 0; attempt < 3; attempt++) {
-        try {
-          const res = await axios.post(
-            `https://www.youtube.com/youtubei/v1/next?key=${this.defaultApiKey}`,
-            {
-              context: {
-                client: {
-                  clientName: client.clientName,
-                  clientVersion: client.clientVersion,
-                  hl: 'ru',
-                  gl: 'RU',
-                },
-              },
-              videoId,
-            },
-            {
-              headers: client.headers,
-              timeout: 15000,
-            }
-          );
-
-          const parsed = this.extractCommentsTokenFromInitialData(res.data);
-          if (parsed.token || parsed.commentsDisabled) {
-            return {
-              innertubeKey: this.defaultApiKey,
-              continuationToken: parsed.token,
-              commentsDisabled: parsed.commentsDisabled,
-            };
-          }
-          break;
-        } catch (err: any) {
-          lastError = err;
-          if (this.isRetryableNetworkOrRateError(err) && attempt < 2) {
-            const delay = 1500 * Math.pow(2, attempt) + Math.floor(Math.random() * 400);
-            console.warn(
-              `[YouTube] Прямой /next (${client.clientName}) вернул ошибку (${err?.message || err}). Повтор через ${delay}мс...`
-            );
-            await new Promise((r) => setTimeout(r, delay));
-            continue;
-          }
-          break;
+    for (const client of this.clientConfigs) {
+      try {
+        const parsed = await this.resolveDirectNextEntry(videoId, client, this.defaultApiKey);
+        if (parsed.token || parsed.commentsDisabled) {
+          return {
+            innertubeKey: this.defaultApiKey,
+            continuationToken: parsed.token,
+            commentsDisabled: parsed.commentsDisabled,
+          };
         }
+      } catch (err: any) {
+        lastError = err;
       }
     }
 
@@ -290,7 +490,11 @@ export class YouTubeScraper {
   /**
    * Извлекает комментарий из современной Entity-схемы (commentViewModel + commentEntityPayload)
    */
-  public parseCommentFromEntityPayload(payload: any, isReply: boolean): RawComment | null {
+  public parseCommentFromEntityPayload(
+    payload: any,
+    isReply: boolean,
+    baseNow: number = Date.now()
+  ): RawComment | null {
     const props = payload?.properties;
     const authorObj = payload?.author;
     if (!props) return null;
@@ -298,17 +502,20 @@ export class YouTubeScraper {
     const text = props.content?.content ?? '';
     const commentId = props.commentId || undefined;
     const author = authorObj?.displayName || props.authorButtonA11y || 'Аноним';
-    const channelId = authorObj?.channelId || commentId || 'unknown_user';
+    const rawChannelId = authorObj?.channelId || undefined;
+    const userId = rawChannelId || `name:${author}`;
     const canonicalUrl =
       authorObj?.channelCommand?.innertubeCommand?.browseEndpoint?.canonicalBaseUrl;
-    const profileUrl = canonicalUrl
-      ? `https://www.youtube.com${canonicalUrl}`
-      : `https://www.youtube.com/channel/${channelId}`;
+    const profileUrl = rawChannelId
+      ? canonicalUrl
+        ? `https://www.youtube.com${canonicalUrl}`
+        : `https://www.youtube.com/channel/${rawChannelId}`
+      : '';
 
-    const commentDate = parseCommentDate(undefined, props.publishedTime);
+    const commentDate = parseCommentDate(undefined, props.publishedTime, baseNow);
 
     return {
-      userId: channelId,
+      userId,
       username: author,
       profileUrl,
       commentText: text,
@@ -321,7 +528,11 @@ export class YouTubeScraper {
   /**
    * Извлекает комментарий из классической Renderer-схемы (commentRenderer)
    */
-  public parseCommentFromRenderer(c: any, isReply: boolean): RawComment | null {
+  public parseCommentFromRenderer(
+    c: any,
+    isReply: boolean,
+    baseNow: number = Date.now()
+  ): RawComment | null {
     if (!c) return null;
 
     const author =
@@ -332,20 +543,23 @@ export class YouTubeScraper {
       c.contentText?.runs?.map((r: any) => r.text).join('') ||
       c.contentText?.simpleText ||
       '';
-    const channelId =
-      c.authorEndpoint?.browseEndpoint?.browseId || c.commentId || 'unknown_user';
+    const rawChannelId = c.authorEndpoint?.browseEndpoint?.browseId || undefined;
+    const userId = rawChannelId || `name:${author}`;
     const canonicalUrl = c.authorEndpoint?.browseEndpoint?.canonicalBaseUrl;
-    const profileUrl = canonicalUrl
-      ? `https://www.youtube.com${canonicalUrl}`
-      : `https://www.youtube.com/channel/${channelId}`;
+    const profileUrl = rawChannelId
+      ? canonicalUrl
+        ? `https://www.youtube.com${canonicalUrl}`
+        : `https://www.youtube.com/channel/${rawChannelId}`
+      : '';
 
     const commentDate = parseCommentDate(
       c.timestampUsec,
-      c.publishedTimeText?.runs?.[0]?.text || c.publishedTimeText?.simpleText
+      c.publishedTimeText?.runs?.[0]?.text || c.publishedTimeText?.simpleText,
+      baseNow
     );
 
     return {
-      userId: channelId,
+      userId,
       username: author,
       profileUrl,
       commentText: text,
@@ -360,7 +574,8 @@ export class YouTubeScraper {
    */
   public parseInnertubePage(
     responseData: any,
-    mutationMap: Map<string, any>
+    mutationMap: Map<string, any>,
+    baseNow: number = Date.now()
   ): {
     nextContinuation: string | null;
     threads: Array<{
@@ -396,12 +611,12 @@ export class YouTubeScraper {
       const vmKey = node?.commentViewModel?.commentKey || node?.commentKey;
       if (vmKey && mutationMap.has(vmKey)) {
         sawCommentStructure = true;
-        return this.parseCommentFromEntityPayload(mutationMap.get(vmKey), isReply);
+        return this.parseCommentFromEntityPayload(mutationMap.get(vmKey), isReply, baseNow);
       }
       const renderer = node?.commentRenderer || (node?.authorText ? node : null);
       if (renderer) {
         sawCommentStructure = true;
-        return this.parseCommentFromRenderer(renderer, isReply);
+        return this.parseCommentFromRenderer(renderer, isReply, baseNow);
       }
       return null;
     };
@@ -473,8 +688,9 @@ export class YouTubeScraper {
         console.log(`[YouTube API] Собрано через Google API: ${comments.length}`);
         return comments;
       } catch (err: any) {
-        if (err?.isCommentsDisabled) {
-          throw new Error('Комментарии к этому видео отключены автором.');
+        const fatalApiError = this.formatOfficialApiFatalError(err);
+        if (fatalApiError) {
+          throw fatalApiError;
         }
         console.warn(`[YouTube API] Ошибка официального API (${err?.message}). Переключаемся на автономный сбор...`);
       }
@@ -532,6 +748,7 @@ export class YouTubeScraper {
    * Сбор через Innertube (WEB commentViewModel + MWEB фолбэк) без API-ключа
    */
   public async fetchWithoutApiKey(videoId: string, options: ScrapingOptions): Promise<RawComment[]> {
+    const baseNow = Date.now();
     const { innertubeKey, continuationToken: initialToken, commentsDisabled } =
       await this.resolveCommentsEntry(videoId);
 
@@ -549,15 +766,35 @@ export class YouTubeScraper {
       );
     }
 
-    const clientsToTry: Array<{ clientName: 'WEB' | 'MWEB'; clientVersion: string }> = [
-      { clientName: 'WEB', clientVersion: '2.20241120.01.00' },
-      { clientName: 'MWEB', clientVersion: '2.20260101.01.00' },
-    ];
-
     let lastClientError: any = null;
 
-    for (const clientCfg of clientsToTry) {
+    for (const clientCfg of this.clientConfigs) {
       try {
+        let clientInitialToken: string | null = initialToken;
+
+        // При переключении на MWEB получаем свежий continuation-токен для MWEB-клиента
+        if (clientCfg.clientName !== 'WEB') {
+          try {
+            const freshEntry = await this.resolveDirectNextEntry(videoId, clientCfg, innertubeKey);
+            if (freshEntry.commentsDisabled) {
+              throw new Error('Комментарии к этому видео отключены автором.');
+            }
+            if (freshEntry.token) {
+              clientInitialToken = freshEntry.token;
+            }
+          } catch (freshErr: any) {
+            if (this.isHttp429(freshErr)) {
+              throw freshErr;
+            }
+            if (freshErr?.message?.includes('отключены автором')) {
+              throw freshErr;
+            }
+            console.warn(
+              `[YouTube] Не удалось получить свежий токен ${clientCfg.clientName}, пробуем исходный (${freshErr?.message || freshErr})`
+            );
+          }
+        }
+
         const comments: RawComment[] = [];
         const seenCommentIds = new Set<string>();
         const seenTokens = new Set<string>();
@@ -571,7 +808,7 @@ export class YouTubeScraper {
           comments.push(c);
         };
 
-        let continuationToken: string | null = initialToken;
+        let continuationToken: string | null = clientInitialToken;
         let pageIndex = 0;
 
         while (continuationToken) {
@@ -589,20 +826,27 @@ export class YouTubeScraper {
             continuationToken
           );
 
-          const parsed = this.parseInnertubePage(data, mutationMap);
+          const parsed = this.parseInnertubePage(data, mutationMap, baseNow);
 
           for (const th of parsed.threads) {
             pushUnique(th.comment);
 
             if (options.includeReplies) {
               for (const inlineReply of th.inlineReplies) {
-                pushUnique(inlineReply);
+                pushUnique({ ...inlineReply, isReply: true });
               }
 
-              let replyToken = th.replyContinuation;
+              const replyTokenQueue: string[] = [];
+              if (th.replyContinuation) {
+                replyTokenQueue.push(th.replyContinuation);
+              }
               const seenReplyTokens = new Set<string>();
-              while (replyToken && !seenReplyTokens.has(replyToken)) {
+
+              while (replyTokenQueue.length > 0) {
+                const replyToken = replyTokenQueue.shift()!;
+                if (seenReplyTokens.has(replyToken)) continue;
                 seenReplyTokens.add(replyToken);
+
                 await new Promise((r) => setTimeout(r, 40));
 
                 let replyData: any;
@@ -623,11 +867,22 @@ export class YouTubeScraper {
                   break;
                 }
 
-                const parsedReplies = this.parseInnertubePage(replyData, mutationMap);
+                const parsedReplies = this.parseInnertubePage(replyData, mutationMap, baseNow);
                 for (const fr of parsedReplies.flatReplies) {
-                  pushUnique(fr);
+                  pushUnique({ ...fr, isReply: true });
                 }
-                replyToken = parsedReplies.nextContinuation;
+                for (const rThread of parsedReplies.threads) {
+                  pushUnique({ ...rThread.comment, isReply: true });
+                  for (const inlineR of rThread.inlineReplies) {
+                    pushUnique({ ...inlineR, isReply: true });
+                  }
+                  if (rThread.replyContinuation && !seenReplyTokens.has(rThread.replyContinuation)) {
+                    replyTokenQueue.push(rThread.replyContinuation);
+                  }
+                }
+                if (parsedReplies.nextContinuation && !seenReplyTokens.has(parsedReplies.nextContinuation)) {
+                  replyTokenQueue.push(parsedReplies.nextContinuation);
+                }
               }
             }
           }
@@ -671,6 +926,25 @@ export class YouTubeScraper {
     return [];
   }
 
+  private mapOfficialComment(snippet: any, commentId: string | undefined, isReply: boolean): RawComment {
+    const author = snippet.authorDisplayName || 'Аноним';
+    const rawChannelId = snippet.authorChannelId?.value || undefined;
+    const userId = rawChannelId || `name:${author}`;
+    const profileUrl = rawChannelId
+      ? snippet.authorChannelUrl || `https://www.youtube.com/channel/${rawChannelId}`
+      : '';
+
+    return {
+      userId,
+      username: author,
+      profileUrl,
+      commentText: snippet.textDisplay || snippet.textOriginal || '',
+      createdAt: new Date(snippet.publishedAt || Date.now()),
+      commentId: commentId || undefined,
+      isReply,
+    };
+  }
+
   /**
    * Резервный/приоритетный сбор через официальный YouTube Data API v3
    */
@@ -690,11 +964,14 @@ export class YouTubeScraper {
         try {
           return await fn();
         } catch (err: any) {
-          const reason = err?.errors?.[0]?.reason || err?.response?.data?.error?.errors?.[0]?.reason;
+          const reason = this.extractGoogleApiErrorReason(err);
           if (reason === 'commentsDisabled') {
             const disabledErr: any = new Error('Комментарии к этому видео отключены автором.');
             disabledErr.isCommentsDisabled = true;
             throw disabledErr;
+          }
+          if (reason && NON_RETRYABLE_GOOGLE_REASONS.has(reason)) {
+            throw err;
           }
           if (attempt < 2 && this.isRetryableNetworkOrRateError(err)) {
             await new Promise((r) => setTimeout(r, 1200 * Math.pow(2, attempt)));
@@ -704,6 +981,13 @@ export class YouTubeScraper {
         }
       }
       throw new Error('YouTube Data API retry limit exceeded');
+    };
+
+    const appendOfficialComment = (snippet: any, id: string | undefined, isReply: boolean) => {
+      if (!snippet) return;
+      if (id && seenIds.has(id)) return;
+      if (id) seenIds.add(id);
+      comments.push(this.mapOfficialComment(snippet, id, isReply));
     };
 
     do {
@@ -726,53 +1010,13 @@ export class YouTubeScraper {
       for (const item of items) {
         const topSnippet = item.snippet?.topLevelComment?.snippet;
         const topId = item.snippet?.topLevelComment?.id || item.id;
-        if (topSnippet && (!topId || !seenIds.has(topId))) {
-          if (topId) seenIds.add(topId);
-          const authorChannelId =
-            topSnippet.authorChannelId?.value || topSnippet.authorDisplayName || 'unknown';
-
-          comments.push({
-            userId: authorChannelId,
-            username: topSnippet.authorDisplayName || 'Аноним',
-            profileUrl:
-              topSnippet.authorChannelUrl ||
-              (authorChannelId !== 'unknown'
-                ? `https://www.youtube.com/channel/${authorChannelId}`
-                : ''),
-            commentText: topSnippet.textDisplay || topSnippet.textOriginal || '',
-            createdAt: new Date(topSnippet.publishedAt || Date.now()),
-            commentId: topId || undefined,
-            isReply: false,
-          });
-        }
+        appendOfficialComment(topSnippet, topId, false);
 
         if (options.includeReplies && (item.snippet?.totalReplyCount || 0) > 0) {
           const loadedReplies = item.replies?.comments || [];
 
           for (const reply of loadedReplies) {
-            const replySnippet = reply.snippet;
-            if (replySnippet) {
-              if (reply.id && seenIds.has(reply.id)) continue;
-              if (reply.id) seenIds.add(reply.id);
-              const replyAuthorId =
-                replySnippet.authorChannelId?.value ||
-                replySnippet.authorDisplayName ||
-                'unknown';
-
-              comments.push({
-                userId: replyAuthorId,
-                username: replySnippet.authorDisplayName || 'Аноним',
-                profileUrl:
-                  replySnippet.authorChannelUrl ||
-                  (replyAuthorId !== 'unknown'
-                    ? `https://www.youtube.com/channel/${replyAuthorId}`
-                    : ''),
-                commentText: replySnippet.textDisplay || replySnippet.textOriginal || '',
-                createdAt: new Date(replySnippet.publishedAt || Date.now()),
-                commentId: reply.id || undefined,
-                isReply: true,
-              });
-            }
+            appendOfficialComment(reply.snippet, reply.id, true);
           }
 
           if (item.snippet.totalReplyCount > loadedReplies.length && item.id) {
@@ -795,35 +1039,27 @@ export class YouTubeScraper {
                 );
 
                 for (const r of repliesRes.data?.items || []) {
-                  if (r.id && seenIds.has(r.id)) continue;
-                  if (r.id) seenIds.add(r.id);
-
-                  const rSnippet = r.snippet;
-                  if (rSnippet) {
-                    const rAuthorId =
-                      rSnippet.authorChannelId?.value ||
-                      rSnippet.authorDisplayName ||
-                      'unknown';
-
-                    comments.push({
-                      userId: rAuthorId,
-                      username: rSnippet.authorDisplayName || 'Аноним',
-                      profileUrl:
-                        rSnippet.authorChannelUrl ||
-                        (rAuthorId !== 'unknown'
-                          ? `https://www.youtube.com/channel/${rAuthorId}`
-                          : ''),
-                      commentText: rSnippet.textDisplay || rSnippet.textOriginal || '',
-                      createdAt: new Date(rSnippet.publishedAt || Date.now()),
-                      commentId: r.id || undefined,
-                      isReply: true,
-                    });
-                  }
+                  appendOfficialComment(r.snippet, r.id, true);
                 }
 
                 replyPageToken = repliesRes.data?.nextPageToken || undefined;
-              } catch {
-                break;
+              } catch (replyErr: any) {
+                const status = replyErr?.response?.status || replyErr?.status || replyErr?.code;
+                const reason = this.extractGoogleApiErrorReason(replyErr);
+                if (
+                  replyErr?.isCommentsDisabled ||
+                  reason === 'commentsDisabled' ||
+                  reason === 'commentNotFound' ||
+                  reason === 'parentCommentNotFound' ||
+                  reason === 'notFound' ||
+                  status === 404
+                ) {
+                  console.warn(
+                    `[YouTube API] Ветка ответов для комментария ${item.id} недоступна (${reason || status}), пропуск.`
+                  );
+                  break;
+                }
+                throw replyErr;
               }
             } while (replyPageToken);
           }

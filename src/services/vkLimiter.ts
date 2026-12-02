@@ -29,14 +29,29 @@ export class VkRateLimiter {
   private isProcessingQueue: boolean = false;
 
   constructor(options?: Partial<RateLimiterOptions>) {
-    this.tokensPerSecond = options?.tokensPerSecond ?? 2.5; // Максимум 2.5 req/sec (при лимите VK 3 req/sec)
-    this.bucketCapacity = options?.bucketCapacity ?? 1;     // Емкость 1 устраняет всплески при t=0
-    this.maxConcurrent = options?.maxConcurrent ?? (config as any)?.vkMaxConcurrentRequests ?? 1; // Строгая сериализация: не более 1 активного запроса к VK API
-    this.minIntervalMs = options?.minIntervalMs ?? (config as any)?.vkMinRequestIntervalMs ?? Math.floor(1000 / this.tokensPerSecond); // Межинтервальная пауза (400мс)
-    this.maxRetries = options?.maxRetries ?? (config as any)?.vkMaxRetries ?? 5;
-    this.baseDelayMs = options?.baseDelayMs ?? 600;
-    this.maxDelayMs = options?.maxDelayMs ?? 12000;
-    this.circuitBreakerPauseMs = options?.circuitBreakerPauseMs ?? (config as any)?.vkCircuitBreakerPauseMs ?? 1500;
+    const validPositive = (val: unknown, fallback: number): number =>
+      typeof val === 'number' && Number.isFinite(val) && val > 0 ? val : fallback;
+    const validNonNegative = (val: unknown, fallback: number): number =>
+      typeof val === 'number' && Number.isFinite(val) && val >= 0 ? val : fallback;
+
+    this.tokensPerSecond = validPositive(options?.tokensPerSecond, 2.5); // Максимум 2.5 req/sec (при лимите VK 3 req/sec)
+    this.bucketCapacity = validPositive(options?.bucketCapacity, 1);     // Емкость 1 устраняет всплески при t=0
+
+    const cfgMaxConcurrent = validPositive((config as any)?.vkMaxConcurrentRequests, 1);
+    this.maxConcurrent = validPositive(options?.maxConcurrent, cfgMaxConcurrent); // Строгая сериализация: не более 1 активного запроса к VK API
+
+    const defaultMinInterval = Math.max(1, Math.floor(1000 / this.tokensPerSecond));
+    const cfgMinInterval = validPositive((config as any)?.vkMinRequestIntervalMs, defaultMinInterval);
+    this.minIntervalMs = validPositive(options?.minIntervalMs, cfgMinInterval); // Межинтервальная пауза (400мс)
+
+    const cfgMaxRetries = validNonNegative((config as any)?.vkMaxRetries, 5);
+    this.maxRetries = validNonNegative(options?.maxRetries, cfgMaxRetries);
+
+    this.baseDelayMs = validPositive(options?.baseDelayMs, 600);
+    this.maxDelayMs = validPositive(options?.maxDelayMs, 12000);
+
+    const cfgCircuitPause = validPositive((config as any)?.vkCircuitBreakerPauseMs, 1500);
+    this.circuitBreakerPauseMs = validPositive(options?.circuitBreakerPauseMs, cfgCircuitPause);
 
     this.tokens = this.bucketCapacity;
     this.lastRefillTime = Date.now();
@@ -187,7 +202,7 @@ export class VkRateLimiter {
       return true;
     }
 
-    const message = (error.message || '').toLowerCase();
+    const message = typeof error.message === 'string' ? error.message.toLowerCase() : '';
     if (
       message.includes('etimedout') ||
       message.includes('econnreset') ||
@@ -237,7 +252,17 @@ export class VkRateLimiter {
 
       // Handle the error outside the try/catch/finally so the slot is already released
       attempt++;
-      const code = thrownError.code || thrownError.error_code;
+      const code = thrownError?.code || thrownError?.error_code;
+      const errorMessage =
+        thrownError !== null &&
+        thrownError !== undefined &&
+        typeof thrownError === 'object' &&
+        'message' in thrownError &&
+        thrownError.message !== undefined
+          ? String(thrownError.message)
+          : thrownError !== null && thrownError !== undefined
+            ? String(thrownError)
+            : 'Unknown error';
 
       // Глобальный circuit breaker: при ошибке 6 (TOO_MANY) замораживаем всю очередь
       if (code === 6 || code === 'TOO_MANY') {
@@ -250,7 +275,7 @@ export class VkRateLimiter {
       if (attempt > this.maxRetries || !this.isRetryableError(thrownError)) {
         console.error(
           `[VkRateLimiter] Задача "${taskName}" прервана (попытка ${attempt}/${this.maxRetries}). Ошибка:`,
-          thrownError.message || thrownError
+          thrownError?.message || (thrownError ?? 'Unknown error')
         );
         throw thrownError;
       }
@@ -265,7 +290,7 @@ export class VkRateLimiter {
       const actualWait = totalDelay + extraWait;
 
       console.warn(
-        `[VkRateLimiter] Перехвачена ошибка ${code || thrownError.message} в "${taskName}". Повтор ${attempt}/${this.maxRetries} через ${actualWait}мс...`
+        `[VkRateLimiter] Перехвачена ошибка ${code || errorMessage} в "${taskName}". Повтор ${attempt}/${this.maxRetries} через ${actualWait}мс...`
       );
 
       // Sleep AFTER releasing the slot (finally already ran)

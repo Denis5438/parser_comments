@@ -2,20 +2,32 @@ import dotenv from 'dotenv';
 import path from 'path';
 dotenv.config();
 
+/**
+ * Parses a positive integer from an environment variable string,
+ * falling back safely on undefined, empty, non-numeric, zero, negative, or NaN values.
+ */
+export function parsePositiveInt(value: string | undefined, fallback: number): number {
+  if (value === undefined) return fallback;
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) return fallback;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
 export const config = {
   telegramBotToken: process.env.TELEGRAM_BOT_TOKEN || '',
   youtubeApiKey: process.env.YOUTUBE_API_KEY || '',
   vkServiceToken: process.env.VK_SERVICE_TOKEN || '',
   instagramSessionId: process.env.INSTAGRAM_SESSION_ID || '',
-  port: parseInt(process.env.PORT || '3000', 10),
+  port: parsePositiveInt(process.env.PORT, 3000),
   downloadsDir: path.resolve(process.cwd(), process.env.DOWNLOADS_DIR || 'temp/downloads'),
   legacyOutputDir: path.resolve(process.cwd(), 'output'),
-  excelMaxAgeMinutes: parseInt(process.env.EXCEL_MAX_AGE_MINUTES || '30', 10),
-  cleanupIntervalMinutes: parseInt(process.env.CLEANUP_INTERVAL_MINUTES || '15', 10),
-  vkMinRequestIntervalMs: parseInt(process.env.VK_MIN_REQUEST_INTERVAL_MS || '400', 10),
-  vkMaxConcurrentRequests: parseInt(process.env.VK_MAX_CONCURRENT_REQUESTS || '1', 10),
-  vkMaxRetries: parseInt(process.env.VK_MAX_RETRIES || '5', 10),
-  vkCircuitBreakerPauseMs: parseInt(process.env.VK_CIRCUIT_BREAKER_PAUSE_MS || '1500', 10),
+  excelMaxAgeMinutes: parsePositiveInt(process.env.EXCEL_MAX_AGE_MINUTES, 30),
+  cleanupIntervalMinutes: parsePositiveInt(process.env.CLEANUP_INTERVAL_MINUTES, 15),
+  vkMinRequestIntervalMs: parsePositiveInt(process.env.VK_MIN_REQUEST_INTERVAL_MS, 400),
+  vkMaxConcurrentRequests: parsePositiveInt(process.env.VK_MAX_CONCURRENT_REQUESTS, 1),
+  vkMaxRetries: parsePositiveInt(process.env.VK_MAX_RETRIES, 5),
+  vkCircuitBreakerPauseMs: parsePositiveInt(process.env.VK_CIRCUIT_BREAKER_PAUSE_MS, 1500),
 };
 
 export function validateConfig(): { valid: boolean; missing: string[] } {

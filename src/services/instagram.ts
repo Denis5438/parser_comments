@@ -2,6 +2,24 @@ import axios from 'axios';
 import { RawComment, ScrapingOptions } from '../types.js';
 import { config } from '../config.js';
 
+const RESERVED_SHORTCODE_SEGMENTS = new Set([
+  'audio',
+  'videos',
+  'effects',
+  'tags',
+  'locations',
+  'hashtag',
+  'explore',
+  'create',
+  'login',
+  'accounts',
+  'stories',
+  'share',
+]);
+
+const MAX_PAGE_RETRIES = 3;
+const REQUEST_PACING_MS = 200;
+
 export class InstagramScraper {
   /**
    * Преобразует короткий код (shortcode) Инстаграма в числовой Media ID
@@ -18,36 +36,138 @@ export class InstagramScraper {
     return id.toString();
   }
 
+  private isInstagramHost(hostname: string): boolean {
+    const host = hostname.toLowerCase();
+    return (
+      host === 'instagram.com' ||
+      host.endsWith('.instagram.com') ||
+      host === 'instagr.am' ||
+      host.endsWith('.instagr.am')
+    );
+  }
+
   /**
-   * Извлекает shortcode из ссылки на публикацию/Reels Instagram
+   * Извлекает shortcode из прямой ссылки на публикацию/Reels Instagram
    */
   public extractShortcode(url: string): string | null {
     try {
-      const match = url.match(/\/(p|reels?|tv)\/([A-Za-z0-9_-]+)/i);
-      return match ? match[2] : null;
+      const parsed = new URL(url.trim());
+      if (!this.isInstagramHost(parsed.hostname)) {
+        return null;
+      }
+
+      const pathname = parsed.pathname;
+      if (/^\/share(?:\/|$)/i.test(pathname)) {
+        return null;
+      }
+
+      const match = pathname.match(/^\/(?:[^/]+\/)?(p|reels?|tv)\/([A-Za-z0-9_-]+)(?:\/|$)/i);
+      if (!match) {
+        return null;
+      }
+
+      const code = match[2];
+      if (RESERVED_SHORTCODE_SEGMENTS.has(code.toLowerCase())) {
+        return null;
+      }
+
+      return code;
     } catch {
       return null;
     }
   }
 
   /**
-   * Выкачивает комментарии к публикации Instagram по чистому HTTPS без запуска браузера
+   * Асинхронно определяет shortcode, разворачивая мобильные ссылки /share/... по редиректам
    */
-  public async fetchComments(url: string, options: ScrapingOptions): Promise<RawComment[]> {
-    const shortcode = this.extractShortcode(url);
-    if (!shortcode) {
-      throw new Error(
-        'Не удалось распознать ссылку Instagram. Поддерживаются ссылки вида instagram.com/p/... или instagram.com/reel/...'
-      );
+  public async resolveShortcode(url: string): Promise<string | null> {
+    const direct = this.extractShortcode(url);
+    if (direct) {
+      return direct;
     }
 
-    const mediaId = this.shortcodeToMediaId(shortcode);
-    const comments: RawComment[] = [];
+    let parsed: URL;
+    try {
+      parsed = new URL(url.trim());
+    } catch {
+      return null;
+    }
 
+    if (!this.isInstagramHost(parsed.hostname)) {
+      return null;
+    }
+
+    const isShareOrShortLink =
+      /^\/share(?:\/|$)/i.test(parsed.pathname) ||
+      parsed.hostname.toLowerCase().endsWith('instagr.am');
+    if (!isShareOrShortLink) {
+      return null;
+    }
+
+    try {
+      const headers: Record<string, string> = {
+        'User-Agent':
+          'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1',
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'ru-RU,ru;q=0.9,en-US;q=0.8',
+      };
+      if (config.instagramSessionId) {
+        headers['Cookie'] = `sessionid=${config.instagramSessionId};`;
+      }
+
+      const res = await axios.get(parsed.toString(), {
+        headers,
+        timeout: 15000,
+        maxRedirects: 5,
+      });
+
+      const finalUrl = res.request?.res?.responseUrl || res.headers?.location || res.config?.url;
+      if (typeof finalUrl === 'string') {
+        const resolved = this.extractShortcodeFromRedirectTarget(finalUrl);
+        if (resolved) {
+          return resolved;
+        }
+      }
+
+      if (typeof res.data === 'string') {
+        const canonicalMatch =
+          res.data.match(/<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']+)["']/i) ||
+          res.data.match(/<meta[^>]+property=["']og:url["'][^>]+content=["']([^"']+)["']/i);
+        if (canonicalMatch?.[1]) {
+          return this.extractShortcodeFromRedirectTarget(canonicalMatch[1]);
+        }
+      }
+    } catch (err: any) {
+      const redirectLocation = err?.response?.headers?.location;
+      if (typeof redirectLocation === 'string') {
+        return this.extractShortcodeFromRedirectTarget(redirectLocation);
+      }
+    }
+
+    return null;
+  }
+
+  private extractShortcodeFromRedirectTarget(targetUrl: string): string | null {
+    const direct = this.extractShortcode(targetUrl);
+    if (direct) return direct;
+    try {
+      const parsed = new URL(targetUrl);
+      const nextParam = parsed.searchParams.get('next');
+      if (nextParam) {
+        const nextUrl = nextParam.startsWith('http')
+          ? nextParam
+          : `https://www.instagram.com${nextParam.startsWith('/') ? '' : '/'}${nextParam}`;
+        return this.extractShortcode(nextUrl);
+      }
+    } catch {}
+    return null;
+  }
+
+  private buildHeaders(): Record<string, string> {
     const headers: Record<string, string> = {
       'User-Agent':
         'Instagram 278.0.0.19.115 (iPhone14,3; iOS 16_5; ru_RU; ru-RU; scale=3.00; 1284x2778; 475283402) AppleWebKit/420+',
-      'X-IG-App-ID': '936619743392459', // Стандартный публичный Web App ID Instagram
+      'X-IG-App-ID': '936619743392459',
       Accept: '*/*',
       'Accept-Language': 'ru-RU,ru;q=0.9,en-US;q=0.8',
     };
@@ -56,21 +176,22 @@ export class InstagramScraper {
       headers['Cookie'] = `sessionid=${config.instagramSessionId};`;
     }
 
-    let cursor: string | null = null;
-    let cursorParamName: 'min_id' | 'max_id' = 'min_id';
-    let hasMore = true;
-    let retryCount = 0;
-    const MAX_PAGE_RETRIES = 3;
+    return headers;
+  }
 
-    while (hasMore) {
+  private async requestInstagramApi(
+    apiUrl: string,
+    params: Record<string, string | boolean>,
+    headers: Record<string, string>,
+    requestState: { count: number },
+    getCollectedCount: () => number
+  ): Promise<any> {
+    for (let attempt = 0; attempt <= MAX_PAGE_RETRIES; attempt++) {
       try {
-        const apiUrl = `https://www.instagram.com/api/v1/media/${mediaId}/comments/`;
-        const params: Record<string, string | boolean> = {
-          can_support_threading: true,
-        };
-        if (cursor) {
-          params[cursorParamName] = cursor;
+        if (requestState.count > 0) {
+          await new Promise((resolve) => setTimeout(resolve, REQUEST_PACING_MS));
         }
+        requestState.count++;
 
         const res = await axios.get(apiUrl, {
           params,
@@ -78,108 +199,318 @@ export class InstagramScraper {
           timeout: 15000,
         });
 
-        retryCount = 0;
-
         const data = res.data;
 
-        // Если Инстаграм вернул страницу входа вместо JSON
-        if (typeof data === 'string' && (data.includes('<html') || data.includes('login'))) {
+        // Отвергаем любые не-JSON / HTML / строковые ответы
+        if (typeof data !== 'object' || data === null || Array.isArray(data)) {
+          const textLower = typeof data === 'string' ? data.toLowerCase() : '';
+          if (
+            textLower.includes('<html') ||
+            textLower.includes('<!doctype') ||
+            textLower.includes('login')
+          ) {
+            const loginErr: any = new Error(
+              'Инстаграм ограничил публичный доступ к этой публикации (требует вход в аккаунт). ' +
+                'Чтобы бот мог собирать комментарии из Instagram, укажите INSTAGRAM_SESSION_ID в файле .env.'
+            );
+            loginErr.isNonRetryable = true;
+            throw loginErr;
+          }
           throw new Error(
-            'Инстаграм ограничил публичный доступ к этой публикации (требует вход в аккаунт). ' +
-              'Чтобы бот мог собирать комментарии из Instagram, укажите INSTAGRAM_SESSION_ID в файле .env.'
+            'Инстаграм вернул некорректный ответ вместо JSON (возможна блокировка или ограничение частоты запросов).'
           );
         }
 
-        if (data && typeof data === 'object' && data.status === 'fail') {
-          throw new Error(
+        if (data.status === 'fail') {
+          const msgLower = String(data.message || '').toLowerCase();
+          const failErr: any = new Error(
             `Инстаграм отклонил публичный запрос (${data.message || 'требуется авторизация'}). ` +
               `Укажите INSTAGRAM_SESSION_ID в файле .env.`
           );
-        }
-
-        const items = data?.comments || [];
-
-        if (!Array.isArray(items) || items.length === 0) {
-          hasMore = false;
-          break;
-        }
-
-        for (const item of items) {
-          const user = item.user || {};
-          const userId = String(user.pk || user.id || user.username || 'unknown_ig_user');
-          const username = user.username || 'Пользователь Instagram';
-          const profileUrl = user.username ? `https://www.instagram.com/${user.username}/` : '';
-          const text = item.text || '';
-          const createdAt = item.created_at ? new Date(item.created_at * 1000) : new Date();
-
-          comments.push({
-            userId,
-            username,
-            profileUrl,
-            commentText: text,
-            createdAt,
-            commentId: String(item.pk || item.id || ''),
-            isReply: false,
-          });
-
-          // Вложенные ответы на комментарии (child comments / threading)
-          if (options.includeReplies && Array.isArray(item.child_comments)) {
-            for (const child of item.child_comments) {
-              const childUser = child.user || {};
-              const cUserId = String(childUser.pk || childUser.id || childUser.username || 'unknown_ig_user');
-              comments.push({
-                userId: cUserId,
-                username: childUser.username || 'Пользователь Instagram',
-                profileUrl: childUser.username ? `https://www.instagram.com/${childUser.username}/` : '',
-                commentText: child.text || '',
-                createdAt: child.created_at ? new Date(child.created_at * 1000) : new Date(),
-                commentId: String(child.pk || child.id || ''),
-                isReply: true,
-              });
-            }
+          if (
+            data.require_login ||
+            msgLower.includes('login') ||
+            msgLower.includes('checkpoint') ||
+            msgLower.includes('challenge')
+          ) {
+            failErr.isNonRetryable = true;
           }
+          throw failErr;
         }
 
-        if (options.onProgress) {
-          await options.onProgress(comments.length);
-        }
-
-        const nextMinId = data?.next_min_id;
-        const nextMaxId = data?.next_max_id;
-        if (nextMinId) {
-          cursor = nextMinId;
-          cursorParamName = 'min_id';
-        } else if (nextMaxId) {
-          cursor = nextMaxId;
-          cursorParamName = 'max_id';
-        } else {
-          cursor = null;
-        }
-
-        const hasMoreComments = Boolean(data?.has_more_comments || data?.has_more_headload_comments);
-        if (!cursor || !hasMoreComments) {
-          hasMore = false;
-        }
+        return data;
       } catch (err: any) {
-        if (err?.response?.status === 400 || err?.response?.status === 401) {
-          throw new Error(
-            'Инстаграм ограничил публичный доступ к этой публикации. Укажите INSTAGRAM_SESSION_ID в .env для авторизованного сбора.'
+        const status = err?.response?.status || err?.status;
+
+        // Fail fast на HTTP 400 / 401 / 403 / 404 и явных non-retryable ошибках
+        if (status === 400 || status === 401 || status === 403) {
+          const authErr: any = new Error(
+            `Инстаграм ограничил публичный доступ к этой публикации (HTTP ${status}). Укажите INSTAGRAM_SESSION_ID в .env для авторизованного сбора.`
           );
+          authErr.status = status;
+          authErr.isNonRetryable = true;
+          throw authErr;
+        }
+        if (status === 404) {
+          const notFoundErr: any = new Error(
+            'Публикация или комментарии Instagram не найдены (HTTP 404).'
+          );
+          notFoundErr.status = 404;
+          notFoundErr.isNonRetryable = true;
+          throw notFoundErr;
+        }
+        if (err?.isNonRetryable) {
+          throw err;
         }
 
-        if (retryCount < MAX_PAGE_RETRIES) {
-          retryCount++;
-          const backoff = 1500 * Math.pow(2, retryCount - 1);
+        if (attempt < MAX_PAGE_RETRIES) {
+          const retryNumber = attempt + 1;
+          const backoff = 1500 * Math.pow(2, attempt);
           console.warn(
-            `[Instagram] Ошибка при сборе комментариев (${err?.message || err}). Повтор ${retryCount}/${MAX_PAGE_RETRIES} через ${backoff}мс...`
+            `[Instagram] Ошибка при сборе комментариев (${err?.message || err}). Повтор ${retryNumber}/${MAX_PAGE_RETRIES} через ${backoff}мс...`
           );
           await new Promise((resolve) => setTimeout(resolve, backoff));
           continue;
         }
 
         throw new Error(
-          `Сбор комментариев Instagram прерван из-за сетевой ошибки после ${MAX_PAGE_RETRIES} попыток: ${err?.message || err}. Собрано ${comments.length} шт.`
+          `Сбор комментариев Instagram прерван из-за сетевой ошибки после ${MAX_PAGE_RETRIES} попыток: ${err?.message || err}. Собрано ${getCollectedCount()} шт.`
         );
+      }
+    }
+  }
+
+  private mapComment(item: any, isReply: boolean): RawComment {
+    const user = item?.user || {};
+    const userId = String(user.pk || user.id || user.username || 'unknown_ig_user');
+    const username = user.username || 'Пользователь Instagram';
+    const profileUrl = user.username ? `https://www.instagram.com/${user.username}/` : '';
+    const text = item?.text || '';
+    const createdAt = item?.created_at ? new Date(item.created_at * 1000) : new Date();
+    const rawId = item?.pk ?? item?.id;
+    const commentId =
+      rawId !== undefined && rawId !== null && rawId !== '' ? String(rawId) : undefined;
+
+    return {
+      userId,
+      username,
+      profileUrl,
+      commentText: text,
+      createdAt,
+      commentId,
+      isReply,
+    };
+  }
+
+  private appendUniqueComment(
+    comment: RawComment,
+    comments: RawComment[],
+    seenCommentIds: Set<string>
+  ): void {
+    if (comment.commentId) {
+      if (seenCommentIds.has(comment.commentId)) return;
+      seenCommentIds.add(comment.commentId);
+    }
+    comments.push(comment);
+  }
+
+  private selectNextCursor(
+    candidates: Array<{ active: boolean; param: 'max_id' | 'min_id'; value: unknown }>,
+    seenCursors: Set<string>
+  ): { cursor: string; paramName: 'max_id' | 'min_id' } | null {
+    for (const c of candidates) {
+      if (!c.active || c.value === undefined || c.value === null || c.value === '') {
+        continue;
+      }
+      const cursorStr = String(c.value);
+      const cursorKey = `${c.param}:${cursorStr}`;
+      if (!seenCursors.has(cursorKey)) {
+        seenCursors.add(cursorKey);
+        return { cursor: cursorStr, paramName: c.param };
+      }
+    }
+    return null;
+  }
+
+  private async fetchChildComments(
+    mediaId: string,
+    parentPk: string,
+    headers: Record<string, string>,
+    requestState: { count: number },
+    comments: RawComment[],
+    seenCommentIds: Set<string>
+  ): Promise<void> {
+    const seenChildCursors = new Set<string>();
+    let childCursor: { cursor: string; paramName: 'max_id' | 'min_id' } | null = null;
+    let hasMoreChildren = true;
+
+    while (hasMoreChildren) {
+      const childUrl = `https://www.instagram.com/api/v1/media/${mediaId}/comments/${parentPk}/child_comments/`;
+      const childParams: Record<string, string | boolean> = {};
+      if (childCursor) {
+        childParams[childCursor.paramName] = childCursor.cursor;
+      }
+
+      let childData: any;
+      try {
+        childData = await this.requestInstagramApi(
+          childUrl,
+          childParams,
+          headers,
+          requestState,
+          () => comments.length
+        );
+      } catch (childErr: any) {
+        if (childErr?.status === 404) {
+          console.warn(
+            `[Instagram] Ветка ответов комментария ${parentPk} не найдена (HTTP 404), пропуск.`
+          );
+          break;
+        }
+        throw childErr;
+      }
+
+      const childItems = childData?.child_comments || childData?.comments || [];
+      if (!Array.isArray(childItems) || childItems.length === 0) {
+        hasMoreChildren = false;
+        break;
+      }
+
+      for (const child of childItems) {
+        this.appendUniqueComment(this.mapComment(child, true), comments, seenCommentIds);
+      }
+
+      const nextChild = this.selectNextCursor(
+        [
+          {
+            active: Boolean(childData?.has_more_tail_child_comments),
+            param: 'max_id',
+            value: childData?.next_max_child_cursor,
+          },
+          {
+            active: Boolean(childData?.has_more_comments),
+            param: 'max_id',
+            value: childData?.next_max_id,
+          },
+          {
+            active: Boolean(childData?.has_more_head_child_comments),
+            param: 'min_id',
+            value: childData?.next_min_child_cursor,
+          },
+          {
+            active: Boolean(childData?.has_more_headload_comments),
+            param: 'min_id',
+            value: childData?.next_min_id,
+          },
+        ],
+        seenChildCursors
+      );
+
+      if (!nextChild) {
+        hasMoreChildren = false;
+      } else {
+        childCursor = nextChild;
+      }
+    }
+  }
+
+  /**
+   * Выкачивает комментарии к публикации Instagram по чистому HTTPS без запуска браузера
+   */
+  public async fetchComments(url: string, options: ScrapingOptions): Promise<RawComment[]> {
+    const shortcode = await this.resolveShortcode(url);
+    if (!shortcode) {
+      throw new Error(
+        'Не удалось распознать ссылку Instagram. Поддерживаются ссылки вида instagram.com/p/..., instagram.com/reel/... или instagram.com/share/...'
+      );
+    }
+
+    const mediaId = this.shortcodeToMediaId(shortcode);
+    const comments: RawComment[] = [];
+    const seenCommentIds = new Set<string>();
+    const seenCursors = new Set<string>();
+    const headers = this.buildHeaders();
+    const requestState = { count: 0 };
+
+    let nextCursor: { cursor: string; paramName: 'min_id' | 'max_id' } | null = null;
+    let hasMore = true;
+
+    while (hasMore) {
+      const apiUrl = `https://www.instagram.com/api/v1/media/${mediaId}/comments/`;
+      const params: Record<string, string | boolean> = {
+        can_support_threading: true,
+      };
+      if (nextCursor) {
+        params[nextCursor.paramName] = nextCursor.cursor;
+      }
+
+      const data = await this.requestInstagramApi(
+        apiUrl,
+        params,
+        headers,
+        requestState,
+        () => comments.length
+      );
+
+      const items = data?.comments || [];
+      if (!Array.isArray(items) || items.length === 0) {
+        hasMore = false;
+        break;
+      }
+
+      for (const item of items) {
+        this.appendUniqueComment(this.mapComment(item, false), comments, seenCommentIds);
+
+        if (options.includeReplies) {
+          const inlineChildren = Array.isArray(item.child_comments)
+            ? item.child_comments
+            : Array.isArray(item.preview_child_comments)
+            ? item.preview_child_comments
+            : [];
+
+          for (const child of inlineChildren) {
+            this.appendUniqueComment(this.mapComment(child, true), comments, seenCommentIds);
+          }
+
+          const parentPk = item.pk ?? item.id;
+          const totalChildCount = Number(item.child_comment_count || 0);
+          if (parentPk && totalChildCount > inlineChildren.length) {
+            await this.fetchChildComments(
+              mediaId,
+              String(parentPk),
+              headers,
+              requestState,
+              comments,
+              seenCommentIds
+            );
+          }
+        }
+      }
+
+      if (options.onProgress) {
+        await options.onProgress(comments.length);
+      }
+
+      const selected = this.selectNextCursor(
+        [
+          {
+            active: Boolean(data?.has_more_comments),
+            param: 'max_id',
+            value: data?.next_max_id,
+          },
+          {
+            active: Boolean(data?.has_more_headload_comments),
+            param: 'min_id',
+            value: data?.next_min_id,
+          },
+        ],
+        seenCursors
+      );
+
+      if (!selected) {
+        hasMore = false;
+      } else {
+        nextCursor = selected;
       }
     }
 

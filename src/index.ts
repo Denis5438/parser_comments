@@ -26,14 +26,14 @@ async function bootstrap() {
     process.exit(1);
   }
 
+  const bot = createBot();
+
   // Запуск HTTP health-сервера (нужен для Render + UptimeRobot).
   // Стартует до bot.start(), чтобы Render сразу получил бинд на порт (Defect 3.1).
-  const healthServer = await startHealthServer(config.port);
+  const healthServer = await startHealthServer(config.port, () => bot.isRunning());
 
   // Запуск службы автоматической периодической очистки Excel-файлов
   startCleanupJob();
-
-  const bot = createBot();
 
   // Обработка мягкой остановки процесса (graceful shutdown)
   let isShuttingDown = false;
@@ -57,11 +57,50 @@ async function bootstrap() {
   process.once('SIGTERM', () => shutdown('SIGTERM'));
 
   console.log('✅ Telegram бот инициализирован. Запуск long polling...');
-  await bot.start({
-    onStart: (botInfo) => {
-      console.log(`🤖 Бот @${botInfo.username} успешно запущен и готов к работе!`);
-    },
-  });
+
+  const MAX_CONFLICT_RETRIES = 5;
+  const CONFLICT_RETRY_DELAY_MS = 3000;
+  let conflictRetries = 0;
+
+  while (!isShuttingDown) {
+    try {
+      try {
+        await bot.api.deleteWebhook({ drop_pending_updates: false });
+      } catch (webhookErr: any) {
+        console.warn(
+          `⚠️ [Bot] Не удалось выполнить deleteWebhook перед запуском: ${webhookErr?.message || webhookErr}`
+        );
+      }
+
+      if (isShuttingDown) {
+        break;
+      }
+
+      await bot.start({
+        onStart: (botInfo) => {
+          console.log(`🤖 Бот @${botInfo.username} успешно запущен и готов к работе!`);
+        },
+      });
+      break;
+    } catch (err: any) {
+      if (isShuttingDown) {
+        console.log('ℹ️ [Bot] Остановка процесса во время запуска.');
+        break;
+      }
+
+      const isConflict409 = err?.error_code === 409 || err?.error?.error_code === 409;
+      if (isConflict409 && conflictRetries < MAX_CONFLICT_RETRIES) {
+        conflictRetries++;
+        console.warn(
+          `⚠️ [Bot] Получена ошибка 409 Conflict (rolling deploy). Повтор ${conflictRetries}/${MAX_CONFLICT_RETRIES} через ${CONFLICT_RETRY_DELAY_MS / 1000}с...`
+        );
+        await new Promise((resolve) => setTimeout(resolve, CONFLICT_RETRY_DELAY_MS));
+        continue;
+      }
+
+      throw err;
+    }
+  }
 }
 
 bootstrap().catch((err) => {

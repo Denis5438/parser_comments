@@ -24,20 +24,23 @@ export class CleanupService {
 
   constructor(options?: Partial<CleanupOptions>) {
     // Дедупликация путей директорий на случай перекрытия или дублирования конфигурации
+    const rawDirs = options?.directories || [
+      config.downloadsDir,
+      config.legacyOutputDir,
+    ];
     this.directories = Array.from(
-      new Set(
-        options?.directories || [
-          config.downloadsDir,
-          config.legacyOutputDir,
-        ]
-      )
+      new Set(rawDirs.filter((d) => typeof d === 'string' && d.trim().length > 0).map((d) => path.resolve(d)))
     );
     // Defect 5.6: Guard against 0 / NaN / negative config values
     const rawMaxAge = options?.maxAgeMs ?? config.excelMaxAgeMinutes * 60 * 1000;
     this.maxAgeMs = Number.isFinite(rawMaxAge) && rawMaxAge > 0 ? rawMaxAge : 30 * 60 * 1000;
 
     const rawInterval = options?.intervalMs ?? config.cleanupIntervalMinutes * 60 * 1000;
-    this.intervalMs = Number.isFinite(rawInterval) && rawInterval > 0 ? rawInterval : 15 * 60 * 1000;
+    const MAX_TIMEOUT_MS = 2147483647;
+    this.intervalMs =
+      Number.isFinite(rawInterval) && rawInterval > 0
+        ? Math.min(rawInterval, MAX_TIMEOUT_MS)
+        : 15 * 60 * 1000;
   }
 
   /**
@@ -149,16 +152,22 @@ export class CleanupService {
           const fullPath = path.join(dir, file);
 
           try {
-            const fileStat = await fs.stat(fullPath);
+            const fileStat = await fs.lstat(fullPath);
 
-            // Пропускаем директории (например, подкаталог с именем test.xlsx или temp.tmp)
+            // Пропускаем директории и символические ссылки
             if (!fileStat.isFile()) {
               continue;
             }
 
-            const fileAgeMs = now - fileStat.mtimeMs;
+            if (!Number.isFinite(fileStat.mtimeMs)) {
+              continue;
+            }
 
-            if (fileAgeMs >= this.maxAgeMs) {
+            const fileAgeMs = now - fileStat.mtimeMs;
+            // Защита от удаления только что созданных/записываемых файлов даже при очень малом maxAgeMs
+            const minSafeAgeMs = Math.max(this.maxAgeMs, 1000);
+
+            if (fileAgeMs >= minSafeAgeMs) {
               const fileSize = fileStat.size;
               await fs.unlink(fullPath);
               stats.deletedFiles++;
@@ -174,8 +183,8 @@ export class CleanupService {
             if (err.code === 'ENOENT') {
               continue;
             }
-            // Файл занят другим процессом (EBUSY / EPERM)
-            if (err.code === 'EBUSY' || err.code === 'EPERM') {
+            // Файл занят другим процессом (EBUSY / EPERM / EACCES)
+            if (err.code === 'EBUSY' || err.code === 'EPERM' || err.code === 'EACCES') {
               console.warn(
                 `[CleanupService] Файл ${file} заблокирован или используется другим процессом. Пропуск.`
               );

@@ -5,9 +5,9 @@ const START_TIME = Date.now();
 /**
  * Формирует статус для /health
  */
-function buildHealthPayload() {
+function buildHealthPayload(status: 'ok' | 'degraded' = 'ok') {
   return {
-    status: 'ok',
+    status,
     service: 'giveaway-contest-bot',
     uptimeSec: Math.floor((Date.now() - START_TIME) / 1000),
     timestamp: new Date().toISOString(),
@@ -18,7 +18,10 @@ function buildHealthPayload() {
  * Запускает легковесный HTTP-сервер для Render и пингеров (UptimeRobot, cron-job)
  * Возвращает Promise, который резолвится при наступлении события 'listening' (Defect 3.1)
  */
-export function startHealthServer(port: number = 3000): Promise<Server> {
+export function startHealthServer(
+  port: number = 3000,
+  isHealthy?: () => boolean
+): Promise<Server> {
   return new Promise((resolve, reject) => {
     const server = http.createServer((req, res) => {
       const urlPath = (req.url || '/').split('?')[0].replace(/\/+$/, '') || '/';
@@ -29,23 +32,28 @@ export function startHealthServer(port: number = 3000): Promise<Server> {
         return res.end('Method Not Allowed');
       }
 
-      // Поддержка HEAD запросов без тела по стандарту RFC 7231 (Defect 3.4)
-      if (req.method === 'HEAD') {
-        res.writeHead(200);
-        return res.end();
-      }
+      const isHead = req.method === 'HEAD';
 
       // /ping — ультралегкий текстовый ответ для UptimeRobot
       if (urlPath === '/ping') {
         res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-        return res.end('pong');
+        return isHead ? res.end() : res.end('pong');
       }
 
       // /health — подробный JSON статус
       if (urlPath === '/health') {
-        const payload = buildHealthPayload();
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify(payload, null, 2));
+        let healthy = true;
+        if (isHealthy) {
+          try {
+            healthy = Boolean(isHealthy());
+          } catch {
+            healthy = false;
+          }
+        }
+        const statusCode = healthy ? 200 : 503;
+        const payload = buildHealthPayload(healthy ? 'ok' : 'degraded');
+        res.writeHead(statusCode, { 'Content-Type': 'application/json; charset=utf-8' });
+        return isHead ? res.end() : res.end(JSON.stringify(payload, null, 2));
       }
 
       // Главная страница /
@@ -57,12 +65,12 @@ export function startHealthServer(port: number = 3000): Promise<Server> {
           uptimeSec: Math.floor((Date.now() - START_TIME) / 1000),
         };
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify(payload, null, 2));
+        return isHead ? res.end() : res.end(JSON.stringify(payload, null, 2));
       }
 
-      // Все остальные пути — 404
+      // Все остальные пути — 404 (для GET и HEAD)
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-      res.end('Not Found');
+      return isHead ? res.end() : res.end('Not Found');
     });
 
     const onError = (err: any) => {

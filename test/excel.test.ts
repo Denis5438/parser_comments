@@ -2,14 +2,14 @@ import assert from 'node:assert';
 import fs from 'fs';
 import ExcelJS from 'exceljs';
 import { deduplicator } from '../src/services/deduplicator.js';
-import { excelService, sanitizeCellValue } from '../src/services/excel.js';
+import { excelService, sanitizeCellValue, truncateForExcel } from '../src/services/excel.js';
 import { RawComment } from '../src/types.js';
 
 async function run() {
   console.log('🧪 Запуск тестов ExcelService и защиты от Formula Injection (CWE-1236)...');
 
-  // 1. Модульные тесты функции sanitizeCellValue
-  console.log('--- Тест 1: Санитизация значений ячеек (CWE-1236 & XML 1.0) ---');
+  // 1. Модульные тесты функции sanitizeCellValue и truncateForExcel
+  console.log('--- Тест 1: Санитизация значений ячеек (CWE-1236 & XML 1.0) и безопасное обрезание ---');
   assert.strictEqual(sanitizeCellValue('=cmd|"/c calc"!A0'), '\'=cmd|"/c calc"!A0', 'Формула с "=" должна экранироваться');
   assert.strictEqual(sanitizeCellValue('+12345'), '\'+12345', 'Значение с "+" должно экранироваться');
   assert.strictEqual(sanitizeCellValue('-999'), '\'-999', 'Значение с "-" должно экранироваться');
@@ -23,7 +23,13 @@ async function run() {
   // Проверка фильтрации XML 1.0 запрещенных управляющих символов
   const withControlChars = 'Hello\x00\x08\x0B\x0C\x0E\x1F\x7FWorld';
   assert.strictEqual(sanitizeCellValue(withControlChars), 'HelloWorld', 'Управляющие символы XML 1.0 должны удаляться');
-  console.log('✅ Тест 1 пройден: sanitizeCellValue корректно экранирует формулы и удаляет XML control chars');
+
+  // Проверка суррогатно-безопасного обрезания (эмодзи на границе лимита)
+  const nearLimit = 'a'.repeat(9) + '🎉'; // length = 11 (emoji at indices 9..10)
+  const truncated = truncateForExcel(nearLimit, 10);
+  const lastCode = truncated.charCodeAt(truncated.length - 1);
+  assert.ok(!(lastCode >= 0xd800 && lastCode <= 0xdbff), 'truncateForExcel не должен оставлять битую суррогатную пару');
+  console.log('✅ Тест 1 пройден: sanitizeCellValue и truncateForExcel работают корректно');
 
   // 2. Тест генерации Excel с потенциально вредоносными данными
   console.log('--- Тест 2: Генерация отчета Excel с формульными инъекциями ---');

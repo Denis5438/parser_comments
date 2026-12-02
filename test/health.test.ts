@@ -99,10 +99,27 @@ async function runTests() {
     assert.strictEqual(headRes.body, '', 'HEAD не должен возвращать тело');
     console.log('✅ HEAD /health -> 200 (empty body)');
 
+    const headNotFoundRes = await request(server, `http://127.0.0.1:${testPort}/unknown-route`, 'HEAD');
+    assert.strictEqual(headNotFoundRes.status, 404, 'HEAD на несуществующий роут должен отдавать 404');
+    assert.strictEqual(headNotFoundRes.body, '');
+    console.log('✅ HEAD /unknown -> 404 (empty body)');
+
     // 6. Тест метода POST (Method Not Allowed)
     const postRes = await request(server, `http://127.0.0.1:${testPort}/ping`, 'POST');
     assert.strictEqual(postRes.status, 405, 'POST должен отдавать 405');
     console.log('✅ POST /ping -> 405 Method Not Allowed');
+
+    // 7. Тест деградации /health при callback isHealthy() === false
+    const degradedServer = await startHealthServer(testPort + 1, () => false);
+    try {
+      const degradedRes = await request(degradedServer, `http://127.0.0.1:${testPort + 1}/health`);
+      assert.strictEqual(degradedRes.status, 503, 'При isHealthy()=false должен возвращаться 503');
+      const degradedJson = JSON.parse(degradedRes.body);
+      assert.strictEqual(degradedJson.status, 'degraded');
+      console.log('✅ GET /health (degraded) -> 503 JSON { status: "degraded" }');
+    } finally {
+      await stopHealthServer(degradedServer);
+    }
 
     console.log('\n✅ ВСЕ ТЕСТЫ HEALTH-СЕРВЕРА УСПЕШНО ПРОЙДЕНЫ!');
   } finally {

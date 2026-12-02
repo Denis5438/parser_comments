@@ -6,6 +6,8 @@ interface DzenMetadata {
   publicationPublisherId?: string;
 }
 
+const MAX_PAGE_RETRIES = 3;
+
 export class DzenScraper {
   private readonly botHeaders = {
     'User-Agent': 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)',
@@ -21,36 +23,59 @@ export class DzenScraper {
     Referer: 'https://dzen.ru/',
   };
 
+  private isSmartCaptchaHtml(html: string): boolean {
+    const lower = html.toLowerCase();
+    return (
+      lower.includes('smartcaptcha') ||
+      lower.includes('captcha.yandex') ||
+      lower.includes('showcaptcha') ||
+      lower.includes('вы не робот') ||
+      lower.includes('are you not a robot')
+    );
+  }
+
   /**
-   * Извлекает documentId (например, native:6a1eacf9...) и publicationPublisherId
+   * Извлекает documentId (native:/video:/article:/ugc:) и publicationPublisherId
    * со страницы публикации Дзена в обход капчи поисковым юзерагентом.
    */
   public async extractPublicationMetadata(url: string): Promise<DzenMetadata | null> {
+    let normalizedUrl: string;
     try {
-      const normalizedUrl = url.replace('zen.yandex.ru', 'dzen.ru');
+      const parsed = new URL(url.trim());
+      if (parsed.hostname.toLowerCase().endsWith('zen.yandex.ru')) {
+        parsed.hostname = 'dzen.ru';
+      }
+      normalizedUrl = parsed.toString();
+    } catch {
+      return null;
+    }
+
+    try {
       const response = await axios.get(normalizedUrl, {
         headers: this.botHeaders,
         timeout: 15000,
         maxRedirects: 5,
       });
 
-      const html = String(response.data);
+      const html = String(response.data || '');
 
       let documentId: string | null = null;
       let publicationPublisherId: string | undefined = undefined;
 
       // 1. Извлекаем из тега zen_object_id: <channelId>:<publicationId>
-      const zenObjectMatch = html.match(/<meta property="zen_object_id" content="([a-f0-9]{24}):([a-f0-9]{24})"/i);
+      const zenObjectMatch =
+        html.match(/<meta[^>]+property=["']zen_object_id["'][^>]+content=["']([a-f0-9]{24}):([a-f0-9]{24})["']/i) ||
+        html.match(/<meta[^>]+content=["']([a-f0-9]{24}):([a-f0-9]{24})["'][^>]+property=["']zen_object_id["']/i);
       if (zenObjectMatch) {
         publicationPublisherId = zenObjectMatch[1];
         documentId = `native:${zenObjectMatch[2]}`;
       }
 
-      // 2. Если zen_object_id не найден, ищем documentId в теле скриптов
+      // 2. Если zen_object_id не найден, ищем documentId в теле скриптов (native/video/article/ugc)
       if (!documentId) {
         const docMatch =
-          html.match(/documentId":"(native:[a-f0-9]{24})"/i) ||
-          html.match(/documentId=(native:[a-f0-9]{24})/i);
+          html.match(/"documentId"\s*:\s*"((?:native|video|article|ugc):[a-z0-9_-]+)"/i) ||
+          html.match(/documentId=((?:native|video|article|ugc):[a-z0-9_-]+)/i);
         if (docMatch) {
           documentId = docMatch[1];
         }
@@ -60,16 +85,27 @@ export class DzenScraper {
       if (!publicationPublisherId) {
         const pubMatch =
           html.match(/publicationPublisherId=([a-f0-9]{24})/i) ||
-          html.match(/"publisher":\{"id":"([a-f0-9]{24})"/i);
+          html.match(/"publicationPublisherId"\s*:\s*"([a-f0-9]{24})"/i) ||
+          html.match(/"publisher"\s*:\s*\{\s*"id"\s*:\s*"([a-f0-9]{24})"/i);
         if (pubMatch) {
           publicationPublisherId = pubMatch[1];
         }
       }
 
-      // 4. Запасной вариант: 24-значный hex ID прямо в URL (исключая ID канала после /id/)
+      if (!documentId && this.isSmartCaptchaHtml(html)) {
+        const captchaErr: any = new Error(
+          'Дзен запросил проверку SmartCaptcha при загрузке публикации. Повторите попытку позже.'
+        );
+        captchaErr.status = 403;
+        captchaErr.isSmartCaptcha = true;
+        throw captchaErr;
+      }
+
+      // 4. Запасной вариант: 24-значный hex ID строго в pathname (исключая ID канала после /id/)
       if (!documentId) {
-        const urlWithoutChannel = normalizedUrl.replace(/\/id\/[a-f0-9]{24}/i, '');
-        const hexMatch = urlWithoutChannel.match(/([a-f0-9]{24})/i);
+        const parsedNormalized = new URL(normalizedUrl);
+        const pathWithoutChannel = parsedNormalized.pathname.replace(/\/id\/[a-f0-9]{24}/gi, '');
+        const hexMatch = pathWithoutChannel.match(/(?:^|[/-])([a-f0-9]{24})(?:$|\/)/i);
         if (hexMatch) {
           documentId = `native:${hexMatch[1]}`;
         }
@@ -80,9 +116,172 @@ export class DzenScraper {
       }
 
       return null;
-    } catch {
+    } catch (err: any) {
+      if (err?.isSmartCaptcha) {
+        throw err;
+      }
+      const status = err?.response?.status || err?.status;
+      if (status === 403) {
+        const forbiddenErr: any = new Error(
+          'Дзен ограничил доступ к странице публикации (HTTP 403 / SmartCaptcha). Повторите попытку позже.'
+        );
+        forbiddenErr.status = 403;
+        throw forbiddenErr;
+      }
+      if (status === 429) {
+        const rateErr: any = new Error(
+          'Дзен временно ограничил частоту запросов (HTTP 429 Too Many Requests). Повторите попытку позже.'
+        );
+        rateErr.status = 429;
+        throw rateErr;
+      }
       return null;
     }
+  }
+
+  private assertValidJsonResponse(data: any, contextLabel: string): void {
+    if (typeof data !== 'object' || data === null || Array.isArray(data)) {
+      const preview = typeof data === 'string' ? data : '';
+      const isCaptcha = typeof data === 'string' && this.isSmartCaptchaHtml(preview);
+      const err: any = new Error(
+        isCaptcha
+          ? `Дзен заблокировал запрос проверкой SmartCaptcha (${contextLabel}).`
+          : `Дзен вернул некорректный ответ вместо JSON (${contextLabel}).`
+      );
+      err.status = isCaptcha ? 403 : 502;
+      err.isSmartCaptcha = isCaptcha;
+      throw err;
+    }
+
+    if (data.type === 'captcha' || data.captcha) {
+      const err: any = new Error(`Дзен заблокировал запрос проверкой SmartCaptcha (${contextLabel}).`);
+      err.status = 403;
+      err.isSmartCaptcha = true;
+      throw err;
+    }
+  }
+
+  private async requestCommentsApi(
+    endpoint: 'root-comments' | 'child-comments',
+    params: Record<string, string | number>,
+    referer: string,
+    getCollectedCount: () => number,
+    allowMissingSkip: boolean = false
+  ): Promise<any> {
+    for (let attempt = 0; attempt <= MAX_PAGE_RETRIES; attempt++) {
+      try {
+        // Pacing: задержка 80мс между запросами для предотвращения SmartCaptcha
+        await new Promise((resolve) => setTimeout(resolve, 80));
+
+        const res = await axios.get(`https://dzen.ru/api/comments/v2/${endpoint}`, {
+          params,
+          headers: {
+            ...this.apiHeaders,
+            Referer: referer,
+          },
+          timeout: endpoint === 'root-comments' ? 15000 : 10000,
+        });
+
+        this.assertValidJsonResponse(res.data, endpoint);
+        return res.data;
+      } catch (err: any) {
+        const status = err?.response?.status || err?.status;
+        if (allowMissingSkip && (status === 404 || status === 410)) {
+          throw err;
+        }
+
+        if (attempt < MAX_PAGE_RETRIES) {
+          const retryNumber = attempt + 1;
+          const backoff = 1500 * Math.pow(2, attempt);
+          console.warn(
+            `[DZEN] Ошибка при сборе комментариев Дзен (${endpoint}: ${err?.message || err}). Повтор ${retryNumber}/${MAX_PAGE_RETRIES} через ${backoff}мс...`
+          );
+          await new Promise((resolve) => setTimeout(resolve, backoff));
+          continue;
+        }
+
+        const collected = getCollectedCount();
+        if (err?.isSmartCaptcha) {
+          const captchaErr: any = new Error(
+            `Сбор комментариев Дзен заблокирован SmartCaptcha после ${MAX_PAGE_RETRIES} попыток. Собрано ${collected} шт.`
+          );
+          captchaErr.status = 403;
+          captchaErr.isSmartCaptcha = true;
+          throw captchaErr;
+        }
+        if (status === 403 || status === 429) {
+          const httpErr: any = new Error(
+            `Дзен ограничил доступ к комментариям (HTTP ${status}) после ${MAX_PAGE_RETRIES} попыток. Собрано ${collected} шт.`
+          );
+          httpErr.status = status;
+          throw httpErr;
+        }
+
+        throw new Error(
+          `Сбор комментариев Дзен прерван из-за сетевой ошибки после ${MAX_PAGE_RETRIES} попыток: ${err?.message || err}. Собрано ${collected} шт.`
+        );
+      }
+    }
+  }
+
+  private mapDzenComment(
+    item: any,
+    usersById: Record<string, any>,
+    isReply: boolean
+  ): RawComment | null {
+    const ed = item?.entityData;
+    if (!ed) return null;
+
+    const userKey = String(ed.authorSafeUid || ed.authorUid);
+    const user = usersById[userKey] || usersById[String(ed.authorUid)] || {};
+    const username =
+      user.displayName || user.name || (user.publisher ? user.publisher.name : '') || 'Пользователь Дзен';
+    const profileUrl = user.publicId
+      ? `https://dzen.ru/user/${user.publicId}`
+      : user.publisher?.channelPath
+      ? `https://dzen.ru${user.publisher.channelPath}`
+      : user.publisher?.id
+      ? `https://dzen.ru/id/${user.publisher.id}`
+      : '';
+
+    return {
+      userId: String(ed.authorSafeUid || ed.authorUid || ed.id),
+      username,
+      profileUrl,
+      commentText: ed.text || '',
+      createdAt: new Date(ed.createdTs || Date.now()),
+      commentId: ed.id !== undefined && ed.id !== null ? String(ed.id) : undefined,
+      isReply,
+    };
+  }
+
+  private appendUniqueComment(
+    mapped: RawComment | null,
+    comments: RawComment[],
+    seenCommentIds: Set<string>
+  ): boolean {
+    if (!mapped) return false;
+    if (mapped.commentId) {
+      if (seenCommentIds.has(mapped.commentId)) return false;
+      seenCommentIds.add(mapped.commentId);
+    }
+    comments.push(mapped);
+    return true;
+  }
+
+  private shouldStopPagination(
+    data: any,
+    items: any[],
+    nextCursor: unknown,
+    seenCursors: Set<string>
+  ): string | null {
+    if (data?.hasMore === false) return null;
+    if (nextCursor === undefined || nextCursor === null || nextCursor === '') return null;
+    const cursorKey = String(nextCursor);
+    if (seenCursors.has(cursorKey)) return null;
+    if (data?.hasMore !== true && items.length < 50) return null;
+    seenCursors.add(cursorKey);
+    return cursorKey;
   }
 
   /**
@@ -96,185 +295,138 @@ export class DzenScraper {
       );
     }
 
+    let safeReferer = 'https://dzen.ru/';
+    try {
+      safeReferer = new URL(url.trim()).toString();
+    } catch {}
+
     const { documentId, publicationPublisherId } = meta;
     const comments: RawComment[] = [];
+    const seenCommentIds = new Set<string>();
+    const seenRootCursors = new Set<string>();
     let fetchAfterCommentId: number | string | null = null;
     let hasMore = true;
-    let retryCount = 0;
-    const MAX_PAGE_RETRIES = 3;
 
     while (hasMore) {
-      try {
-        // Pacing: задержка 80мс между запросами для предотвращения SmartCaptcha
-        await new Promise((resolve) => setTimeout(resolve, 80));
+      const params: Record<string, string | number> = {
+        documentId,
+        batchSize: 50,
+        sorting: 'oldest',
+      };
+      if (publicationPublisherId) {
+        params.publicationPublisherId = publicationPublisherId;
+      }
+      if (fetchAfterCommentId) {
+        params.fetchAfterCommentId = fetchAfterCommentId;
+      }
 
-        const params: Record<string, string | number> = {
-          documentId,
-          batchSize: 50,
-          sorting: 'oldest',
-        };
+      const data = await this.requestCommentsApi(
+        'root-comments',
+        params,
+        safeReferer,
+        () => comments.length
+      );
 
-        if (publicationPublisherId) {
-          params.publicationPublisherId = publicationPublisherId;
-        }
+      const items = data?.items;
+      const usersById = data?.usersById || {};
+      const metaByCommentId = data?.metaByCommentId || {};
 
-        if (fetchAfterCommentId) {
-          params.fetchAfterCommentId = fetchAfterCommentId;
-        }
+      if (!Array.isArray(items) || items.length === 0) {
+        hasMore = false;
+        break;
+      }
 
-        const res = await axios.get('https://dzen.ru/api/comments/v2/root-comments', {
-          params,
-          headers: {
-            ...this.apiHeaders,
-            Referer: url,
-          },
-          timeout: 15000,
-        });
+      for (const item of items) {
+        const mappedRoot = this.mapDzenComment(item, usersById, false);
+        this.appendUniqueComment(mappedRoot, comments, seenCommentIds);
 
-        retryCount = 0; // Сброс счетчика при успешном ответе
+        const ed = item?.entityData;
+        if (options.includeReplies && ed?.id !== undefined && ed?.id !== null) {
+          const commentMeta = metaByCommentId[String(ed.id)] || metaByCommentId[ed.id];
+          if (commentMeta && commentMeta.childrenCount > 0) {
+            const seenChildCursors = new Set<string>();
+            let childFetchAfter: string | number | null = null;
+            let hasMoreChild = true;
 
-        const data = res.data;
-        const items = data?.items || [];
-        const usersById = data?.usersById || {};
-        const metaByCommentId = data?.metaByCommentId || {};
+            while (hasMoreChild) {
+              const childParams: Record<string, string | number> = {
+                rootCommentId: ed.id,
+                documentId,
+                batchSize: 50,
+                sorting: 'oldest',
+              };
+              if (publicationPublisherId) {
+                childParams.publicationPublisherId = publicationPublisherId;
+              }
+              if (childFetchAfter) {
+                childParams.fetchAfterCommentId = childFetchAfter;
+              }
 
-        if (!Array.isArray(items) || items.length === 0) {
-          hasMore = false;
-          break;
-        }
-
-        for (const item of items) {
-          const ed = item.entityData;
-          if (!ed) continue;
-
-          const userKey = String(ed.authorSafeUid || ed.authorUid);
-          const user = usersById[userKey] || usersById[String(ed.authorUid)] || {};
-          const username =
-            user.displayName || user.name || (user.publisher ? user.publisher.name : '') || 'Пользователь Дзен';
-          const profileUrl = user.publicId
-            ? `https://dzen.ru/user/${user.publicId}`
-            : user.publisher?.channelPath
-            ? `https://dzen.ru${user.publisher.channelPath}`
-            : user.publisher?.id
-            ? `https://dzen.ru/id/${user.publisher.id}`
-            : '';
-
-          comments.push({
-            userId: String(ed.authorSafeUid || ed.authorUid || ed.id),
-            username,
-            profileUrl,
-            commentText: ed.text || '',
-            createdAt: new Date(ed.createdTs || Date.now()),
-            commentId: String(ed.id),
-            isReply: false,
-          });
-
-          // Вложенные ответы (если включена опция includeReplies)
-          if (options.includeReplies) {
-            const commentMeta = metaByCommentId[String(ed.id)] || metaByCommentId[ed.id];
-            if (commentMeta && commentMeta.childrenCount > 0) {
+              let childData: any;
               try {
-                let childFetchAfter: string | number | null = null;
-                let hasMoreChild = true;
-
-                while (hasMoreChild) {
-                  // Pacing между запросами дочерних комментариев
-                  await new Promise((resolve) => setTimeout(resolve, 80));
-
-                  const childParams: Record<string, string | number> = {
-                    rootCommentId: ed.id,
-                    documentId,
-                    batchSize: 50,
-                  };
-                  if (publicationPublisherId) {
-                    childParams.publicationPublisherId = publicationPublisherId;
-                  }
-                  if (childFetchAfter) {
-                    childParams.fetchAfterCommentId = childFetchAfter;
-                  }
-
-                  const childRes = await axios.get('https://dzen.ru/api/comments/v2/child-comments', {
-                    params: childParams,
-                    headers: {
-                      ...this.apiHeaders,
-                      Referer: url,
-                    },
-                    timeout: 10000,
-                  });
-
-                  const childItems = childRes.data?.items || [];
-                  const childUsers = childRes.data?.usersById || {};
-
-                  if (!Array.isArray(childItems) || childItems.length === 0) {
-                    hasMoreChild = false;
-                    break;
-                  }
-
-                  for (const child of childItems) {
-                    const ced = child.entityData;
-                    if (!ced) continue;
-
-                    const cUserKey = String(ced.authorSafeUid || ced.authorUid);
-                    const cUser = childUsers[cUserKey] || childUsers[String(ced.authorUid)] || {};
-                    const cUsername =
-                      cUser.displayName || cUser.name || (cUser.publisher ? cUser.publisher.name : '') || 'Пользователь Дзен';
-                    const cProfileUrl = cUser.publicId
-                      ? `https://dzen.ru/user/${cUser.publicId}`
-                      : cUser.publisher?.channelPath
-                      ? `https://dzen.ru${cUser.publisher.channelPath}`
-                      : cUser.publisher?.id
-                      ? `https://dzen.ru/id/${cUser.publisher.id}`
-                      : '';
-
-                    comments.push({
-                      userId: String(ced.authorSafeUid || ced.authorUid || ced.id),
-                      username: cUsername,
-                      profileUrl: cProfileUrl,
-                      commentText: ced.text || '',
-                      createdAt: new Date(ced.createdTs || Date.now()),
-                      commentId: String(ced.id),
-                      isReply: true,
-                    });
-                  }
-
-                  const lastChild = childItems[childItems.length - 1];
-                  childFetchAfter = lastChild?.entityData?.id;
-                  if (childItems.length < 50 || !childFetchAfter) {
-                    hasMoreChild = false;
-                  }
+                childData = await this.requestCommentsApi(
+                  'child-comments',
+                  childParams,
+                  safeReferer,
+                  () => comments.length,
+                  true
+                );
+              } catch (childErr: any) {
+                const status = childErr?.response?.status || childErr?.status;
+                if (status === 404 || status === 410) {
+                  console.warn(
+                    `[DZEN] Ветка ответов для комментария ${ed.id} недоступна (HTTP ${status}), пропуск.`
+                  );
+                  break;
                 }
-              } catch (childErr) {
-                console.warn(`[DZEN] Не удалось загрузить ветку ответов для комментария ${ed.id}:`, childErr);
+                throw childErr;
+              }
+
+              const childItems = childData?.items;
+              const childUsers = childData?.usersById || {};
+
+              if (!Array.isArray(childItems) || childItems.length === 0) {
+                hasMoreChild = false;
+                break;
+              }
+
+              for (const child of childItems) {
+                const mappedChild = this.mapDzenComment(child, childUsers, true);
+                this.appendUniqueComment(mappedChild, comments, seenCommentIds);
+              }
+
+              const lastChild = childItems[childItems.length - 1];
+              const nextChildCursor = this.shouldStopPagination(
+                childData,
+                childItems,
+                lastChild?.entityData?.id,
+                seenChildCursors
+              );
+              if (!nextChildCursor) {
+                hasMoreChild = false;
+              } else {
+                childFetchAfter = nextChildCursor;
               }
             }
           }
         }
+      }
 
-        if (options.onProgress) {
-          await options.onProgress(comments.length);
-        }
+      if (options.onProgress) {
+        await options.onProgress(comments.length);
+      }
 
-        // Обновляем маркер следующей страницы
-        const lastItem = items[items.length - 1];
-        fetchAfterCommentId = lastItem?.entityData?.id;
-
-        if (items.length < 50 || !fetchAfterCommentId) {
-          hasMore = false;
-        }
-      } catch (err: any) {
-        if (retryCount < MAX_PAGE_RETRIES) {
-          retryCount++;
-          const backoff = 1500 * Math.pow(2, retryCount - 1);
-          console.warn(
-            `[DZEN] Ошибка при сборе комментариев Дзен (${err?.message || err}). Повтор ${retryCount}/${MAX_PAGE_RETRIES} через ${backoff}мс...`
-          );
-          await new Promise((resolve) => setTimeout(resolve, backoff));
-          continue;
-        }
-
-        throw new Error(
-          `Сбор комментариев Дзен прерван из-за сетевой ошибки после ${MAX_PAGE_RETRIES} попыток: ${err?.message || err}. Собрано ${comments.length} шт.`
-        );
+      const lastItem = items[items.length - 1];
+      const nextRootCursor = this.shouldStopPagination(
+        data,
+        items,
+        lastItem?.entityData?.id,
+        seenRootCursors
+      );
+      if (!nextRootCursor) {
+        hasMore = false;
+      } else {
+        fetchAfterCommentId = nextRootCursor;
       }
     }
 

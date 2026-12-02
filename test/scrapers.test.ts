@@ -40,6 +40,8 @@ assert.strictEqual(instagramScraper.extractShortcode(tvUrl), 'XYZ987654');
 // Неподдерживаемые или профильные ссылки должны возвращать null
 assert.strictEqual(instagramScraper.extractShortcode('https://www.instagram.com/username/'), null);
 assert.strictEqual(instagramScraper.extractShortcode('https://www.instagram.com/explore/'), null);
+assert.strictEqual(instagramScraper.extractShortcode('https://www.instagram.com/reels/audio/12345/'), null);
+assert.strictEqual(instagramScraper.extractShortcode('https://www.instagram.com/share/reel/abc/'), null);
 assert.strictEqual(instagramScraper.extractShortcode('invalid-url'), null);
 
 // Проверка вычисления MediaId из shortcode
@@ -61,6 +63,8 @@ assert.strictEqual(youtubeScraper.extractVideoId('https://youtu.be/wieGWjd8mQM/'
 assert.strictEqual(youtubeScraper.extractVideoId('https://www.youtube.com/shorts/dQw4w9WgXcQ/'), 'dQw4w9WgXcQ');
 assert.strictEqual(youtubeScraper.extractVideoId('https://www.youtube.com/live/dQw4w9WgXcQ'), 'dQw4w9WgXcQ');
 assert.strictEqual(youtubeScraper.extractVideoId('https://www.youtube.com/embed/dQw4w9WgXcQ'), 'dQw4w9WgXcQ');
+assert.strictEqual(youtubeScraper.extractVideoId('https://youtu.be/watch?v=dQw4w9WgXcQ'), 'dQw4w9WgXcQ');
+assert.strictEqual(youtubeScraper.extractVideoId('https://notyoutube.com/watch?v=dQw4w9WgXcQ'), null);
 
 // Тест извлечения токена строго из comments-section (игнорируя рекомендации)
 const mockInitialData = {
@@ -152,7 +156,15 @@ const dateDaysAgo = parseCommentDate(undefined, '3 дня назад');
 const diffDays = (nowMs - dateDaysAgo.getTime()) / (86400 * 1000);
 assert.ok(Math.abs(diffDays - 3) < 0.1, 'Разница должна составлять примерно 3 дня');
 
-// 3) Относительное время на английском
+// 3) Относительное время на английском и сокращенные форматы (YT-2)
+const baseNow = 1764720000000;
+assert.strictEqual(parseCommentDate(undefined, 'только что', baseNow).getTime(), baseNow);
+assert.strictEqual(parseCommentDate(undefined, 'just now', baseNow).getTime(), baseNow);
+assert.strictEqual(parseCommentDate(undefined, 'час назад', baseNow).getTime(), baseNow - 3600 * 1000);
+assert.strictEqual(parseCommentDate(undefined, '2 ч. назад', baseNow).getTime(), baseNow - 2 * 3600 * 1000);
+assert.strictEqual(parseCommentDate(undefined, '3 дн. назад', baseNow).getTime(), baseNow - 3 * 86400 * 1000);
+assert.strictEqual(parseCommentDate(undefined, '3mo ago', baseNow).getTime(), baseNow - 3 * 30 * 86400 * 1000);
+
 const dateMinAgo = parseCommentDate(undefined, '10 minutes ago');
 const diffMin = (nowMs - dateMinAgo.getTime()) / (60 * 1000);
 assert.ok(Math.abs(diffMin - 10) < 0.1, 'Разница должна составлять примерно 10 минут');
@@ -170,9 +182,15 @@ assert.deepStrictEqual(vkWall, { type: 'wall', ownerId: -123456, itemId: 789 });
 const vkVideo = vkScraper.parseUrl('https://vk.com/video-123456_999999');
 assert.deepStrictEqual(vkVideo, { type: 'video', ownerId: -123456, itemId: 999999 });
 
+const vkClip = vkScraper.parseUrl('https://vkvideo.ru/clip-123456_777888');
+assert.deepStrictEqual(vkClip, { type: 'video', ownerId: -123456, itemId: 777888 });
+
+const vkZVideo = vkScraper.parseUrl('https://vk.com/videos-123456?z=video-123456_555666');
+assert.deepStrictEqual(vkZVideo, { type: 'video', ownerId: -123456, itemId: 555666 });
+
 const vkFeedWall = vkScraper.parseUrl('https://vk.com/feed?w=wall100_200');
 assert.deepStrictEqual(vkFeedWall, { type: 'wall', ownerId: 100, itemId: 200 });
 
-console.log('✅ Тест 3 пройден: VK URL парсер корректно распознает wall и video ссылки');
+console.log('✅ Тест 3 пройден: VK URL парсер корректно распознает wall, video, clip и ?z= ссылки');
 
 console.log('\n🎉 ВСЕ ТЕСТЫ SCRAPERS УСПЕШНО ПРОЙДЕНЫ!');
