@@ -7,9 +7,12 @@
   "scripts": {
     "start": "node server.js",
     "dev": "tsx watch src/index.ts",
-    "build": "tsc",
+    "build": "node -e \"import('node:fs').then(f=>f.rmSync('dist',{recursive:true,force:true}))\" && tsc",
     "postinstall": "npm run build",
     "test": "tsx test/deduplication.test.ts && tsx test/excel.test.ts && tsx test/health.test.ts && tsx test/cleanup.test.ts && tsx test/vkLimiter.test.ts && tsx test/scrapers.test.ts"
+  },
+  "engines": {
+    "node": ">=20"
   },
   "keywords": [
     "telegram-bot",

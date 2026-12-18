@@ -6,15 +6,18 @@ import { DeduplicationResult } from '../types.js';
 import { config } from '../config.js';
 
 const MAX_HYPERLINKS_PER_SHEET = 65000;
+const MAX_HYPERLINK_LENGTH = 2000;
 
 /**
- * Удаляет невалидные управляющие символы XML 1.0 (Defect 5.5)
- * и экранирует формульные инъекции Excel (CWE-1236, Defect 5.1)
+ * Удаляет невалидные управляющие символы XML 1.0 (Defect 5.5), одиночные суррогаты,
+ * non-characters (\uFFFE/\uFFFF) и экранирует формульные инъекции Excel (CWE-1236, Defect 5.1)
  */
 export function sanitizeCellValue(val: any): any {
   if (typeof val !== 'string') return val;
-  // 1. Фильтруем запрещенные символы XML 1.0
-  let cleaned = val.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '');
+  // 1. Фильтруем запрещенные символы XML 1.0, \uFFFE/\uFFFF и одиночные UTF-16 суррогаты
+  let cleaned = val
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\uFFFE\uFFFF]/g, '')
+    .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '');
   // 2. Защита от CSV/Excel formula injection (CWE-1236)
   if (/^[=+\-@\t\r]/.test(cleaned)) {
     cleaned = "'" + cleaned;
@@ -70,11 +73,12 @@ export class ExcelService {
     await fs.mkdir(outputDir, { recursive: true });
 
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const sanitizedDomain =
+    const sanitizedDomain = (
       postUrl
         .replace(/^https?:\/\//, '')
         .split('/')[0]
-        .replace(/[^a-zA-Z0-9]/g, '_') || 'unknown';
+        .replace(/[^a-zA-Z0-9]/g, '_') || 'unknown'
+    ).slice(0, 64);
     const randomSuffix = crypto.randomBytes(3).toString('hex');
     const filePath = path.join(
       outputDir,
@@ -92,9 +96,15 @@ export class ExcelService {
     const writerStream = (workbook as any).stream as
       | (NodeJS.EventEmitter & { closed?: boolean; destroy?: () => void })
       | undefined;
+    const zipStream = (workbook as any).zip as
+      | (NodeJS.EventEmitter & { abort?: () => void })
+      | undefined;
     let streamError: Error | null = null;
     writerStream?.on('error', (streamErr: Error) => {
       if (!streamError) streamError = streamErr;
+    });
+    zipStream?.on('error', (zipErr: Error) => {
+      if (!streamError) streamError = zipErr;
     });
 
     try {
@@ -162,7 +172,11 @@ export class ExcelService {
         const rawUrl = typeof participant.profileUrl === 'string' ? participant.profileUrl : '';
         const cleanUrl = rawUrl.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '').trim();
         const isHttpUrl = /^https?:\/\//i.test(cleanUrl);
-        const canAddHyperlink = isHttpUrl && sheet1Hyperlinks < MAX_HYPERLINKS_PER_SHEET;
+        const canAddHyperlink =
+          isHttpUrl &&
+          cleanUrl.length > 0 &&
+          cleanUrl.length <= MAX_HYPERLINK_LENGTH &&
+          sheet1Hyperlinks < MAX_HYPERLINKS_PER_SHEET;
 
         const row = sheetParticipants.addRow({
           number: participant.number,
@@ -248,7 +262,11 @@ export class ExcelService {
         const rawUrl = typeof dup.profileUrl === 'string' ? dup.profileUrl : '';
         const cleanUrl = rawUrl.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '').trim();
         const isHttpUrl = /^https?:\/\//i.test(cleanUrl);
-        const canAddHyperlink = isHttpUrl && sheet2Hyperlinks < MAX_HYPERLINKS_PER_SHEET;
+        const canAddHyperlink =
+          isHttpUrl &&
+          cleanUrl.length > 0 &&
+          cleanUrl.length <= MAX_HYPERLINK_LENGTH &&
+          sheet2Hyperlinks < MAX_HYPERLINKS_PER_SHEET;
 
         const row = sheetDuplicates.addRow({
           idx: dupIndex++,
@@ -294,6 +312,9 @@ export class ExcelService {
       if (streamError) throw streamError;
       return filePath;
     } catch (err) {
+      try {
+        zipStream?.abort?.();
+      } catch {}
       try {
         if (writerStream && !writerStream.closed) {
           await new Promise<void>((resolve) => {

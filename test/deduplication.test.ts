@@ -261,4 +261,35 @@ assert.strictEqual(resNaN.participants[0].username, 'GoodDate', 'Коррект�
 
 console.log('✅ ТЕСТ 6 пройден: DD-1..DD-4 работают безупречно');
 
+// -------------------------------------------------------------
+// ТЕСТ 7: Дедупликация одинаковых commentId и \u2060 / \u00AD
+// -------------------------------------------------------------
+console.log('\n--- ТЕСТ 7: Дедупликация по commentId и удаление \\u2060 / \\u00AD ---');
+
+assert.strictEqual(deduplicator.cleanText('Иван\u2060 \u00ADполе'), 'иван поле');
+
+const dupIdComments: RawComment[] = [
+  {
+    userId: 'u_dup_id',
+    username: 'Честный',
+    profileUrl: 'https://vk.com/honest',
+    commentText: 'Участвую',
+    createdAt: new Date('2026-12-01T10:00:00Z'),
+    commentId: '999',
+  },
+  {
+    userId: 'u_dup_id',
+    username: 'Честный',
+    profileUrl: 'https://vk.com/honest',
+    commentText: 'Участвую',
+    createdAt: new Date('2026-12-01T10:00:00Z'),
+    commentId: '999',
+  },
+];
+const resDupId = deduplicator.processComments(dupIdComments, 'disqualify', false, ['Участвую'], 'exact');
+assert.strictEqual(resDupId.participants.length, 1, 'Повтор одного commentId не должен дисквалифицировать честного участника');
+assert.strictEqual(resDupId.duplicates.length, 0, 'Повтор одного commentId не должен попадать в дубли');
+
+console.log('✅ ТЕСТ 7 пройден: одинаковые commentId не приводят к ложной дисквалификации');
+
 console.log('\n🎉 ВСЕ ТЕСТЫ DeduplicationService УСПЕШНО ПРОЙДЕНЫ!');

@@ -272,6 +272,64 @@ async function runRateLimiterTests() {
   assert.strictEqual(leakTestLimiter.getActiveRequests(), 0, 'После завершения всех задач activeRequests должен быть 0');
   console.log('✅ Тест 7 пройден: activeRequests освобождается перед сном при бэкоффе (нет блокировки/утечки параллельности)');
 
+  // 8. Проверка AbortError, fetch failed (cause) и HTTP 429/500
+  console.log('--- Тест 8: Повторы при AbortError, fetch failed (cause) и HTTP 429/500 ---');
+  let abortAttempts = 0;
+  const abortRes = await shortRetryLimiter.execute(async () => {
+    abortAttempts++;
+    if (abortAttempts < 2) {
+      const err: any = new Error('This operation was aborted');
+      err.name = 'AbortError';
+      throw err;
+    }
+    return 'abort_recovered';
+  }, 'abort_test');
+  assert.strictEqual(abortRes, 'abort_recovered');
+  assert.strictEqual(abortAttempts, 2);
+
+  let fetchCauseAttempts = 0;
+  const fetchCauseRes = await shortRetryLimiter.execute(async () => {
+    fetchCauseAttempts++;
+    if (fetchCauseAttempts < 2) {
+      const cause: any = new Error('connect ECONNRESET');
+      cause.code = 'ECONNRESET';
+      const err: any = new TypeError('fetch failed');
+      err.cause = cause;
+      throw err;
+    }
+    return 'fetch_recovered';
+  }, 'fetch_cause_test');
+  assert.strictEqual(fetchCauseRes, 'fetch_recovered');
+  assert.strictEqual(fetchCauseAttempts, 2);
+
+  let http429Attempts = 0;
+  const http429Res = await shortRetryLimiter.execute(async () => {
+    http429Attempts++;
+    if (http429Attempts < 2) {
+      const err: any = new Error('Too Many Requests');
+      err.status = 429;
+      throw err;
+    }
+    return 'http_429_recovered';
+  }, 'http_429_test');
+  assert.strictEqual(http429Res, 'http_429_recovered');
+  assert.strictEqual(http429Attempts, 2);
+
+  let http500Attempts = 0;
+  const http500Res = await shortRetryLimiter.execute(async () => {
+    http500Attempts++;
+    if (http500Attempts < 2) {
+      const err: any = new Error('Internal Server Error');
+      err.status = 500;
+      throw err;
+    }
+    return 'http_500_recovered';
+  }, 'http_500_test');
+  assert.strictEqual(http500Res, 'http_500_recovered');
+  assert.strictEqual(http500Attempts, 2);
+
+  console.log('✅ Тест 8 пройден: AbortError, fetch failed (cause) и HTTP 429/500 корректно повторяются');
+
   console.log('\n🎉 Все тесты VkRateLimiter / VkLimiter успешно пройдены!');
 }
 

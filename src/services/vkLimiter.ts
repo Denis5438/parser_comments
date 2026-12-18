@@ -116,6 +116,7 @@ export class VkRateLimiter {
     if (canDispatchImmediately) {
       this.tokens -= 1;
       this.lastDispatchTime = now;
+      this.activeRequests += 1;
       return;
     }
 
@@ -160,6 +161,7 @@ export class VkRateLimiter {
       if (this.tokens >= 1 && this.queue.length > 0) {
         this.tokens -= 1;
         this.lastDispatchTime = now;
+        this.activeRequests += 1;
         const next = this.queue.shift();
         if (next) {
           next();
@@ -176,11 +178,11 @@ export class VkRateLimiter {
   /**
    * Проверяет, является ли ошибка VK или сети повторимой (retryable).
    */
-  public isRetryableError(error: any): boolean {
-    if (!error) return false;
+  public isRetryableError(error: any, depth: number = 0): boolean {
+    if (!error || depth > 3) return false;
 
     // Ошибки VK API
-    const code = error.code || error.error_code;
+    const code = error.code ?? error.error_code;
     if (code === 1 || code === 'UNKNOWN_ERROR') return true; // Unknown error occurred (transient)
     if (code === 6 || code === 'TOO_MANY') return true; // Слишком много запросов в секунду
     if (code === 9 || code === 'FLOOD') return true;    // Flood control
@@ -188,16 +190,34 @@ export class VkRateLimiter {
 
     // HTTP status codes от прокси-балансировщиков VK
     const httpStatus = error.response?.status || error.statusCode || error.status;
-    if (httpStatus === 502 || httpStatus === 503 || httpStatus === 504) return true;
+    if (
+      httpStatus === 429 ||
+      httpStatus === 500 ||
+      httpStatus === 502 ||
+      httpStatus === 503 ||
+      httpStatus === 504
+    ) {
+      return true;
+    }
 
-    // Ошибки сети / таймауты
+    // Ошибки сети / таймауты / AbortError / TimeoutError
+    const errName = typeof error.name === 'string' ? error.name : '';
+    if (errName === 'AbortError' || errName === 'TimeoutError') {
+      return true;
+    }
+
     const errCodeStr = String(code || '').toUpperCase();
     if (
       errCodeStr === 'ETIMEDOUT' ||
       errCodeStr === 'ECONNRESET' ||
       errCodeStr === 'ECONNREFUSED' ||
+      errCodeStr === 'ECONNABORTED' ||
       errCodeStr === 'EAI_AGAIN' ||
-      errCodeStr === 'ENOTFOUND'
+      errCodeStr === 'ENOTFOUND' ||
+      errCodeStr === 'UND_ERR_CONNECT_TIMEOUT' ||
+      errCodeStr === 'UND_ERR_HEADERS_TIMEOUT' ||
+      errCodeStr === 'UND_ERR_BODY_TIMEOUT' ||
+      errCodeStr === 'UND_ERR_SOCKET'
     ) {
       return true;
     }
@@ -207,15 +227,24 @@ export class VkRateLimiter {
       message.includes('etimedout') ||
       message.includes('econnreset') ||
       message.includes('econnrefused') ||
+      message.includes('econnaborted') ||
       message.includes('enotfound') ||
       message.includes('eai_again') ||
       message.includes('socket hang up') ||
       message.includes('network error') ||
+      message.includes('fetch failed') ||
+      message.includes('aborted') ||
+      message.includes('timeout') ||
       message.includes('gateway timeout') ||
       message.includes('bad gateway') ||
-      message.includes('service unavailable')
+      message.includes('service unavailable') ||
+      message.includes('too many requests')
     ) {
       return true;
+    }
+
+    if (error.cause) {
+      return this.isRetryableError(error.cause, depth + 1);
     }
 
     return false;
@@ -235,7 +264,6 @@ export class VkRateLimiter {
       let hasResult = false;
       let thrownError: any = null;
 
-      this.activeRequests++;
       try {
         result = await fn();
         hasResult = true;

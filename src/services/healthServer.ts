@@ -23,12 +23,24 @@ export function startHealthServer(
   isHealthy?: () => boolean
 ): Promise<Server> {
   return new Promise((resolve, reject) => {
+    const checkHealthy = (): boolean => {
+      if (!isHealthy) return true;
+      try {
+        return Boolean(isHealthy());
+      } catch {
+        return false;
+      }
+    };
+
     const server = http.createServer((req, res) => {
       const urlPath = (req.url || '/').split('?')[0].replace(/\/+$/, '') || '/';
 
       // Разрешаем только безопасные методы GET и HEAD для health-check
       if (req.method !== 'GET' && req.method !== 'HEAD') {
-        res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.writeHead(405, {
+          'Content-Type': 'text/plain; charset=utf-8',
+          Allow: 'GET, HEAD',
+        });
         return res.end('Method Not Allowed');
       }
 
@@ -36,20 +48,14 @@ export function startHealthServer(
 
       // /ping — ультралегкий текстовый ответ для UptimeRobot
       if (urlPath === '/ping') {
-        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-        return isHead ? res.end() : res.end('pong');
+        const healthy = checkHealthy();
+        res.writeHead(healthy ? 200 : 503, { 'Content-Type': 'text/plain; charset=utf-8' });
+        return isHead ? res.end() : res.end(healthy ? 'pong' : 'degraded');
       }
 
       // /health — подробный JSON статус
       if (urlPath === '/health') {
-        let healthy = true;
-        if (isHealthy) {
-          try {
-            healthy = Boolean(isHealthy());
-          } catch {
-            healthy = false;
-          }
-        }
+        const healthy = checkHealthy();
         const statusCode = healthy ? 200 : 503;
         const payload = buildHealthPayload(healthy ? 'ok' : 'degraded');
         res.writeHead(statusCode, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -58,9 +64,10 @@ export function startHealthServer(
 
       // Главная страница /
       if (urlPath === '/') {
+        const healthy = checkHealthy();
         const payload = {
           service: 'giveaway-contest-bot',
-          status: 'running',
+          status: healthy ? 'running' : 'degraded',
           endpoints: ['/ping', '/health'],
           uptimeSec: Math.floor((Date.now() - START_TIME) / 1000),
         };
@@ -106,6 +113,7 @@ export async function stopHealthServer(server: Server | Promise<Server> | null |
       }
       resolve();
     });
+    (actualServer as any).closeAllConnections?.();
     // Таймаут на случай незакрытых соединений
     setTimeout(() => resolve(), 3000).unref();
   });

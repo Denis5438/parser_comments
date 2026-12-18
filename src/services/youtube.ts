@@ -95,10 +95,30 @@ export function parseCommentDate(
   if (numMatch) {
     const num = parseInt(numMatch[1], 10);
     const unit = numMatch[2].toLowerCase();
-    const unitMs = resolveRelativeUnitMs(unit);
-    if (unitMs > 0 && !isNaN(num)) {
-      return new Date(baseNow - num * unitMs);
+    const isYearUnit =
+      unit.startsWith('год') ||
+      unit.startsWith('лет') ||
+      unit.startsWith('year') ||
+      unit.startsWith('yr') ||
+      unit === 'г' ||
+      unit === 'л' ||
+      unit === 'y';
+    const isStandaloneCalendarYear =
+      isYearUnit &&
+      num >= 1900 &&
+      num <= 2100 &&
+      !clean.includes('назад') &&
+      !clean.includes('ago');
+    if (!isStandaloneCalendarYear) {
+      const unitMs = resolveRelativeUnitMs(unit);
+      if (unitMs > 0 && !isNaN(num)) {
+        return new Date(baseNow - num * unitMs);
+      }
     }
+  }
+
+  if (clean.includes('вчера') || clean.includes('yesterday')) {
+    return new Date(baseNow - 86400 * 1000);
   }
 
   if (
@@ -133,6 +153,9 @@ const NON_RETRYABLE_GOOGLE_REASONS = new Set([
   'ipRefererBlocked',
   'quotaExceeded',
   'dailyLimitExceeded',
+  'videoNotFound',
+  'channelNotFound',
+  'processingFailure',
 ]);
 
 export class YouTubeScraper {
@@ -164,9 +187,66 @@ export class YouTubeScraper {
   };
 
   private readonly clientConfigs: InnertubeClientConfig[] = [
-    { clientName: 'WEB', clientVersion: '2.20241120.01.00', headers: this.webApiHeaders },
+    { clientName: 'WEB', clientVersion: '2.20260301.00.00', headers: this.webApiHeaders },
     { clientName: 'MWEB', clientVersion: '2.20260101.01.00', headers: this.mwebHeaders },
   ];
+
+  private throwIfAborted(signal?: AbortSignal): void {
+    if (signal?.aborted) {
+      const err: any = new Error('Сбор комментариев YouTube отменён.');
+      err.name = 'AbortError';
+      throw err;
+    }
+  }
+
+  private buildProfileUrl(rawChannelId?: string, canonicalUrl?: string): string {
+    if (!rawChannelId) return '';
+    if (canonicalUrl) {
+      if (canonicalUrl.startsWith('http://') || canonicalUrl.startsWith('https://')) {
+        return canonicalUrl;
+      }
+      return `https://www.youtube.com${canonicalUrl.startsWith('/') ? '' : '/'}${canonicalUrl}`;
+    }
+    return `https://www.youtube.com/channel/${rawChannelId}`;
+  }
+
+  private extractJsonObjectAfterMarker(html: string, markerRegex: RegExp): string | null {
+    const match = markerRegex.exec(html);
+    if (!match) return null;
+    const start = html.indexOf('{', match.index + match[0].length - 1);
+    if (start === -1) return null;
+
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+
+    for (let i = start; i < html.length; i++) {
+      const ch = html[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === '{') {
+        depth++;
+      } else if (ch === '}') {
+        depth--;
+        if (depth === 0) {
+          return html.slice(start, i + 1);
+        }
+      }
+    }
+
+    return null;
+  }
 
   private isAllowedYouTubeHost(hostname: string): boolean {
     const host = hostname.toLowerCase();
@@ -219,7 +299,12 @@ export class YouTubeScraper {
         if (parsed.pathname.includes(prefix)) {
           const part = parsed.pathname.split(prefix)[1];
           const id = part?.split('/')[0];
-          if (id) return id;
+          if (id) {
+            if (prefix === '/embed/' && id.toLowerCase() === 'videoseries') {
+              return null;
+            }
+            return id;
+          }
         }
       }
 
@@ -230,23 +315,34 @@ export class YouTubeScraper {
   }
 
   private isHttp429(err: any): boolean {
-    const status = err?.response?.status || err?.status;
+    const status = err?.response?.status || err?.status || (typeof err?.code === 'number' ? err.code : undefined);
     const msg = String(err?.message || '').toLowerCase();
     return status === 429 || msg.includes('status code 429') || msg.includes('too many requests');
   }
 
   private isRetryableNetworkOrRateError(err: any): boolean {
+    if (err?.name === 'AbortError' || err?.name === 'CanceledError') return false;
     if (this.isHttp429(err)) return true;
-    const status = err?.response?.status || err?.status;
-    if (status === 500 || status === 502 || status === 503 || status === 504) return true;
+    const status =
+      err?.response?.status ||
+      err?.status ||
+      (typeof err?.code === 'number' ? err.code : undefined);
+    if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
+      return true;
+    }
     const code = String(err?.code || '').toUpperCase();
-    return (
+    if (
       code === 'ETIMEDOUT' ||
       code === 'ECONNRESET' ||
       code === 'ECONNREFUSED' ||
+      code === 'ECONNABORTED' ||
       code === 'EAI_AGAIN' ||
       code === 'ENOTFOUND'
-    );
+    ) {
+      return true;
+    }
+    const msg = String(err?.message || '').toLowerCase();
+    return msg.includes('timeout');
   }
 
   private extractGoogleApiErrorReason(err: any): string | undefined {
@@ -294,6 +390,17 @@ export class YouTubeScraper {
       return new Error(
         'Превышен лимит частоты запросов для YOUTUBE_API_KEY (rateLimitExceeded). Повторите попытку позже.'
       );
+    }
+    if (reason === 'videoNotFound') {
+      return new Error(
+        'Видео не найдено на YouTube. Возможно, оно было удалено или ссылка содержит неверный идентификатор.'
+      );
+    }
+    if (reason === 'channelNotFound') {
+      return new Error('Канал автора видео не найден на YouTube.');
+    }
+    if (reason === 'processingFailure') {
+      return new Error('Видео ещё обрабатывается YouTube или недоступно из-за ошибки обработки.');
     }
 
     return null;
@@ -355,12 +462,14 @@ export class YouTubeScraper {
   private async resolveDirectNextEntry(
     videoId: string,
     client: InnertubeClientConfig,
-    innertubeKey: string = this.defaultApiKey
+    innertubeKey: string = this.defaultApiKey,
+    signal?: AbortSignal
   ): Promise<{ token: string | null; commentsDisabled: boolean }> {
     for (let attempt = 0; attempt < 3; attempt++) {
+      this.throwIfAborted(signal);
       try {
         const res = await axios.post(
-          `https://www.youtube.com/youtubei/v1/next?key=${innertubeKey}`,
+          `https://www.youtube.com/youtubei/v1/next?key=${encodeURIComponent(innertubeKey)}`,
           {
             context: {
               client: {
@@ -375,11 +484,15 @@ export class YouTubeScraper {
           {
             headers: client.headers,
             timeout: 15000,
+            signal,
           }
         );
 
         return this.extractCommentsTokenFromInitialData(res.data);
       } catch (err: any) {
+        if (err?.name === 'AbortError' || err?.name === 'CanceledError' || signal?.aborted) {
+          this.throwIfAborted(signal);
+        }
         if (this.isRetryableNetworkOrRateError(err) && attempt < 2) {
           const delay = 1500 * Math.pow(2, attempt) + Math.floor(Math.random() * 400);
           console.warn(
@@ -398,35 +511,63 @@ export class YouTubeScraper {
   /**
    * Извлекает токен и API-ключ со страницы /watch с ретраями и fallback через прямой /youtubei/v1/next
    */
-  private async resolveCommentsEntry(videoId: string): Promise<{
+  private async resolveCommentsEntry(
+    videoId: string,
+    signal?: AbortSignal
+  ): Promise<{
     innertubeKey: string;
     continuationToken: string | null;
     commentsDisabled: boolean;
+    sourceClient: 'WEB' | 'MWEB';
+    webClientVersion?: string;
   }> {
     let lastError: any = null;
+    let extractedKey: string = this.defaultApiKey;
+    let extractedWebVersion: string | undefined = undefined;
 
     // Попытка 1: Загрузка watch-страницы (до 2 попыток при временных сбоях, при 429 сразу идем в direct /next)
     for (let attempt = 0; attempt < 2; attempt++) {
+      this.throwIfAborted(signal);
       try {
         const pageRes = await axios.get(`https://www.youtube.com/watch?v=${videoId}`, {
           headers: this.browserHeaders,
           timeout: 15000,
+          signal,
         });
         const html = String(pageRes.data);
         const keyMatch = html.match(/"INNERTUBE_API_KEY":"([^"]+)"/);
-        const innertubeKey = keyMatch ? keyMatch[1] : this.defaultApiKey;
+        if (keyMatch) {
+          extractedKey = keyMatch[1];
+        }
+        const versionMatch = html.match(/"INNERTUBE_CLIENT_VERSION":"([^"]+)"/);
+        if (versionMatch && versionMatch[1].startsWith('2.')) {
+          extractedWebVersion = versionMatch[1];
+        }
 
         // Сначала парсим ytInitialData (гарантирует токен именно секции комментариев, а не похожих видео)
         let continuationToken: string | null = null;
         let commentsDisabled = false;
-        const ytDataMatch = html.match(/var ytInitialData = (\{.*?\});<\/script>/s);
-        if (ytDataMatch) {
+        const ytDataJson = this.extractJsonObjectAfterMarker(html, /var\s+ytInitialData\s*=\s*\{/);
+        if (ytDataJson) {
           try {
-            const data = JSON.parse(ytDataMatch[1]);
+            const data = JSON.parse(ytDataJson);
             const parsed = this.extractCommentsTokenFromInitialData(data);
             continuationToken = parsed.token;
             commentsDisabled = parsed.commentsDisabled;
           } catch {}
+        }
+
+        // Fallback regex на случай нестандартного форматирования ytInitialData
+        if (!continuationToken && !commentsDisabled) {
+          const ytDataMatch = html.match(/var ytInitialData = (\{.*?\});<\/script>/s);
+          if (ytDataMatch) {
+            try {
+              const data = JSON.parse(ytDataMatch[1]);
+              const parsed = this.extractCommentsTokenFromInitialData(data);
+              continuationToken = parsed.token;
+              commentsDisabled = parsed.commentsDisabled;
+            } catch {}
+          }
         }
 
         // Резервный regex-поиск именно внутри блока comments-section
@@ -440,9 +581,18 @@ export class YouTubeScraper {
         }
 
         if (continuationToken || commentsDisabled) {
-          return { innertubeKey, continuationToken, commentsDisabled };
+          return {
+            innertubeKey: extractedKey,
+            continuationToken,
+            commentsDisabled,
+            sourceClient: 'WEB',
+            webClientVersion: extractedWebVersion,
+          };
         }
       } catch (err: any) {
+        if (err?.name === 'AbortError' || err?.name === 'CanceledError' || signal?.aborted) {
+          this.throwIfAborted(signal);
+        }
         lastError = err;
         if (this.isHttp429(err)) {
           console.warn(`[YouTube] /watch вернул 429 для ${videoId}, переключаемся на прямой Innertube /next...`);
@@ -457,16 +607,31 @@ export class YouTubeScraper {
 
     // Попытка 2 (Direct /next Fallback): обходит GET /watch HTML, снижая риск 429 и consent-заглушек
     for (const client of this.clientConfigs) {
+      this.throwIfAborted(signal);
+      const effectiveClient: InnertubeClientConfig =
+        client.clientName === 'WEB' && extractedWebVersion
+          ? { ...client, clientVersion: extractedWebVersion }
+          : client;
       try {
-        const parsed = await this.resolveDirectNextEntry(videoId, client, this.defaultApiKey);
+        const parsed = await this.resolveDirectNextEntry(
+          videoId,
+          effectiveClient,
+          extractedKey,
+          signal
+        );
         if (parsed.token || parsed.commentsDisabled) {
           return {
-            innertubeKey: this.defaultApiKey,
+            innertubeKey: extractedKey,
             continuationToken: parsed.token,
             commentsDisabled: parsed.commentsDisabled,
+            sourceClient: effectiveClient.clientName,
+            webClientVersion: extractedWebVersion,
           };
         }
       } catch (err: any) {
+        if (err?.name === 'AbortError' || err?.name === 'CanceledError' || signal?.aborted) {
+          this.throwIfAborted(signal);
+        }
         lastError = err;
       }
     }
@@ -506,11 +671,7 @@ export class YouTubeScraper {
     const userId = rawChannelId || `name:${author}`;
     const canonicalUrl =
       authorObj?.channelCommand?.innertubeCommand?.browseEndpoint?.canonicalBaseUrl;
-    const profileUrl = rawChannelId
-      ? canonicalUrl
-        ? `https://www.youtube.com${canonicalUrl}`
-        : `https://www.youtube.com/channel/${rawChannelId}`
-      : '';
+    const profileUrl = this.buildProfileUrl(rawChannelId, canonicalUrl);
 
     const commentDate = parseCommentDate(undefined, props.publishedTime, baseNow);
 
@@ -546,11 +707,7 @@ export class YouTubeScraper {
     const rawChannelId = c.authorEndpoint?.browseEndpoint?.browseId || undefined;
     const userId = rawChannelId || `name:${author}`;
     const canonicalUrl = c.authorEndpoint?.browseEndpoint?.canonicalBaseUrl;
-    const profileUrl = rawChannelId
-      ? canonicalUrl
-        ? `https://www.youtube.com${canonicalUrl}`
-        : `https://www.youtube.com/channel/${rawChannelId}`
-      : '';
+    const profileUrl = this.buildProfileUrl(rawChannelId, canonicalUrl);
 
     const commentDate = parseCommentDate(
       c.timestampUsec,
@@ -607,10 +764,12 @@ export class YouTubeScraper {
       item?.continuationItemRenderer?.button?.buttonRenderer?.command?.continuationCommand?.token ||
       null;
 
+    const resolvedKeys = new Set<string>();
     const resolveNode = (node: any, isReply: boolean): RawComment | null => {
       const vmKey = node?.commentViewModel?.commentKey || node?.commentKey;
       if (vmKey && mutationMap.has(vmKey)) {
         sawCommentStructure = true;
+        resolvedKeys.add(vmKey);
         return this.parseCommentFromEntityPayload(mutationMap.get(vmKey), isReply, baseNow);
       }
       const renderer = node?.commentRenderer || (node?.authorText ? node : null);
@@ -632,9 +791,12 @@ export class YouTubeScraper {
           nextContinuation = pageTok;
         }
 
-        // Если это дочерняя страница ответов (элементы прямо commentViewModel / commentRenderer)
-        if (item.commentViewModel || item.commentRenderer) {
-          const parsedReply = resolveNode(item.commentViewModel || item.commentRenderer, true);
+        // Если это дочерняя страница ответов (элементы прямо commentViewModel / commentRenderer / comment)
+        if (item.commentViewModel || item.commentRenderer || item.comment) {
+          const parsedReply = resolveNode(
+            item.commentViewModel || item.commentRenderer || item.comment,
+            true
+          );
           if (parsedReply) {
             flatReplies.push(parsedReply);
           }
@@ -658,7 +820,10 @@ export class YouTubeScraper {
           if (rTok) {
             replyContinuation = rTok;
           }
-          const parsedR = resolveNode(rItem.commentViewModel || rItem.commentRenderer, true);
+          const parsedR = resolveNode(
+            rItem.commentViewModel || rItem.commentRenderer || rItem.comment,
+            true
+          );
           if (parsedR) {
             inlineReplies.push(parsedR);
           }
@@ -666,6 +831,10 @@ export class YouTubeScraper {
 
         threads.push({ comment: topComment, inlineReplies, replyContinuation });
       }
+    }
+
+    for (const key of resolvedKeys) {
+      mutationMap.delete(key);
     }
 
     return { nextContinuation, threads, flatReplies, sawCommentStructure };
@@ -706,15 +875,17 @@ export class YouTubeScraper {
     innertubeKey: string,
     clientName: 'WEB' | 'MWEB',
     clientVersion: string,
-    continuation: string
+    continuation: string,
+    signal?: AbortSignal
   ): Promise<any> {
     const maxRetries = 4;
     const headers = clientName === 'WEB' ? this.webApiHeaders : this.mwebHeaders;
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      this.throwIfAborted(signal);
       try {
         const res = await axios.post(
-          `https://www.youtube.com/youtubei/v1/next?key=${innertubeKey}`,
+          `https://www.youtube.com/youtubei/v1/next?key=${encodeURIComponent(innertubeKey)}`,
           {
             context: {
               client: {
@@ -726,10 +897,13 @@ export class YouTubeScraper {
             },
             continuation,
           },
-          { headers, timeout: 15000 }
+          { headers, timeout: 15000, signal }
         );
         return res.data;
       } catch (err: any) {
+        if (err?.name === 'AbortError' || err?.name === 'CanceledError' || signal?.aborted) {
+          this.throwIfAborted(signal);
+        }
         if (attempt < maxRetries && this.isRetryableNetworkOrRateError(err)) {
           const extra429 = this.isHttp429(err) ? 1500 : 0;
           const backoff = extra429 + 1200 * Math.pow(2, attempt) + Math.floor(Math.random() * 500);
@@ -749,11 +923,16 @@ export class YouTubeScraper {
    */
   public async fetchWithoutApiKey(videoId: string, options: ScrapingOptions): Promise<RawComment[]> {
     const baseNow = Date.now();
-    const { innertubeKey, continuationToken: initialToken, commentsDisabled } =
-      await this.resolveCommentsEntry(videoId);
+    const {
+      innertubeKey,
+      continuationToken: initialToken,
+      commentsDisabled,
+      sourceClient,
+      webClientVersion,
+    } = await this.resolveCommentsEntry(videoId, options.signal);
 
     console.log(
-      `[YouTube] Ключ: ${Boolean(innertubeKey)}, Токен: ${Boolean(initialToken)}, Отключены: ${commentsDisabled}`
+      `[YouTube] Ключ: ${Boolean(innertubeKey)}, Токен: ${Boolean(initialToken)}, Клиент: ${sourceClient}, Отключены: ${commentsDisabled}`
     );
 
     if (commentsDisabled) {
@@ -766,16 +945,28 @@ export class YouTubeScraper {
       );
     }
 
+    const effectiveClients: InnertubeClientConfig[] = this.clientConfigs.map((cfg) =>
+      cfg.clientName === 'WEB' && webClientVersion
+        ? { ...cfg, clientVersion: webClientVersion }
+        : cfg
+    );
+
     let lastClientError: any = null;
 
-    for (const clientCfg of this.clientConfigs) {
+    for (const clientCfg of effectiveClients) {
+      this.throwIfAborted(options.signal);
       try {
         let clientInitialToken: string | null = initialToken;
 
-        // При переключении на MWEB получаем свежий continuation-токен для MWEB-клиента
-        if (clientCfg.clientName !== 'WEB') {
+        // Если текущий клиент отличается от клиента, выдавшего initialToken, запрашиваем свежий токен
+        if (clientCfg.clientName !== sourceClient) {
           try {
-            const freshEntry = await this.resolveDirectNextEntry(videoId, clientCfg, innertubeKey);
+            const freshEntry = await this.resolveDirectNextEntry(
+              videoId,
+              clientCfg,
+              innertubeKey,
+              options.signal
+            );
             if (freshEntry.commentsDisabled) {
               throw new Error('Комментарии к этому видео отключены автором.');
             }
@@ -783,6 +974,9 @@ export class YouTubeScraper {
               clientInitialToken = freshEntry.token;
             }
           } catch (freshErr: any) {
+            if (freshErr?.name === 'AbortError' || options.signal?.aborted) {
+              throw freshErr;
+            }
             if (this.isHttp429(freshErr)) {
               throw freshErr;
             }
@@ -812,6 +1006,7 @@ export class YouTubeScraper {
         let pageIndex = 0;
 
         while (continuationToken) {
+          this.throwIfAborted(options.signal);
           if (seenTokens.has(continuationToken)) {
             console.warn('[YouTube] Повторный continuation token: обнаружен цикл пагинации, завершение.');
             break;
@@ -823,7 +1018,8 @@ export class YouTubeScraper {
             innertubeKey,
             clientCfg.clientName,
             clientCfg.clientVersion,
-            continuationToken
+            continuationToken,
+            options.signal
           );
 
           const parsed = this.parseInnertubePage(data, mutationMap, baseNow);
@@ -843,6 +1039,7 @@ export class YouTubeScraper {
               const seenReplyTokens = new Set<string>();
 
               while (replyTokenQueue.length > 0) {
+                this.throwIfAborted(options.signal);
                 const replyToken = replyTokenQueue.shift()!;
                 if (seenReplyTokens.has(replyToken)) continue;
                 seenReplyTokens.add(replyToken);
@@ -855,9 +1052,13 @@ export class YouTubeScraper {
                     innertubeKey,
                     clientCfg.clientName,
                     clientCfg.clientVersion,
-                    replyToken
+                    replyToken,
+                    options.signal
                   );
                 } catch (replyErr: any) {
+                  if (replyErr?.name === 'AbortError' || options.signal?.aborted) {
+                    throw replyErr;
+                  }
                   if (this.isHttp429(replyErr)) {
                     throw replyErr;
                   }
@@ -891,8 +1092,13 @@ export class YouTubeScraper {
             await options.onProgress(comments.length);
           }
 
-          // Если первая страница от клиента не дала ни одного комментария, а структура отличается — пробуем следующий клиент
+          // Если первая страница от клиента не дала ни одного комментария, пробуем следующий клиент
           if (pageIndex === 1 && comments.length === 0 && !parsed.nextContinuation) {
+            if (!parsed.sawCommentStructure) {
+              lastClientError = new Error(
+                `YouTube (${clientCfg.clientName}) вернул ответ без структуры комментариев (возможна защита от ботов или изменение формата).`
+              );
+            }
             break;
           }
 
@@ -906,10 +1112,16 @@ export class YouTubeScraper {
           return comments;
         }
       } catch (err: any) {
+        if (err?.name === 'AbortError' || options.signal?.aborted) {
+          throw err;
+        }
         lastClientError = err;
         console.warn(
           `[YouTube] Ошибка клиента ${clientCfg.clientName}: ${err?.message || err}`
         );
+        if (this.isHttp429(err)) {
+          break;
+        }
       }
     }
 
@@ -952,6 +1164,7 @@ export class YouTubeScraper {
     const youtube = google.youtube({
       version: 'v3',
       auth: config.youtubeApiKey,
+      timeout: 15000,
     });
 
     const comments: RawComment[] = [];
@@ -961,9 +1174,13 @@ export class YouTubeScraper {
 
     const callWithRetry = async <T>(fn: () => Promise<T>): Promise<T> => {
       for (let attempt = 0; attempt < 3; attempt++) {
+        this.throwIfAborted(options.signal);
         try {
           return await fn();
         } catch (err: any) {
+          if (err?.name === 'AbortError' || err?.name === 'CanceledError' || options.signal?.aborted) {
+            this.throwIfAborted(options.signal);
+          }
           const reason = this.extractGoogleApiErrorReason(err);
           if (reason === 'commentsDisabled') {
             const disabledErr: any = new Error('Комментарии к этому видео отключены автором.');
@@ -991,19 +1208,23 @@ export class YouTubeScraper {
     };
 
     do {
+      this.throwIfAborted(options.signal);
       if (nextPageToken) {
         if (seenPageTokens.has(nextPageToken)) break;
         seenPageTokens.add(nextPageToken);
       }
 
       const response: any = await callWithRetry(() =>
-        youtube.commentThreads.list({
-          part: ['snippet', 'replies'],
-          videoId: videoId,
-          maxResults: 100,
-          pageToken: nextPageToken,
-          textFormat: 'plainText',
-        })
+        youtube.commentThreads.list(
+          {
+            part: ['snippet', 'replies'],
+            videoId: videoId,
+            maxResults: 100,
+            pageToken: nextPageToken,
+            textFormat: 'plainText',
+          },
+          { timeout: 15000, signal: options.signal }
+        )
       );
 
       const items = response.data.items || [];
@@ -1023,19 +1244,23 @@ export class YouTubeScraper {
             let replyPageToken: string | undefined = undefined;
             const seenReplyTokens = new Set<string>();
             do {
+              this.throwIfAborted(options.signal);
               if (replyPageToken) {
                 if (seenReplyTokens.has(replyPageToken)) break;
                 seenReplyTokens.add(replyPageToken);
               }
               try {
                 const repliesRes: any = await callWithRetry(() =>
-                  youtube.comments.list({
-                    part: ['snippet'],
-                    parentId: item.id,
-                    maxResults: 100,
-                    pageToken: replyPageToken,
-                    textFormat: 'plainText',
-                  })
+                  youtube.comments.list(
+                    {
+                      part: ['snippet'],
+                      parentId: item.id,
+                      maxResults: 100,
+                      pageToken: replyPageToken,
+                      textFormat: 'plainText',
+                    },
+                    { timeout: 15000, signal: options.signal }
+                  )
                 );
 
                 for (const r of repliesRes.data?.items || []) {
@@ -1044,6 +1269,13 @@ export class YouTubeScraper {
 
                 replyPageToken = repliesRes.data?.nextPageToken || undefined;
               } catch (replyErr: any) {
+                if (
+                  replyErr?.name === 'AbortError' ||
+                  replyErr?.name === 'CanceledError' ||
+                  options.signal?.aborted
+                ) {
+                  this.throwIfAborted(options.signal);
+                }
                 const status = replyErr?.response?.status || replyErr?.status || replyErr?.code;
                 const reason = this.extractGoogleApiErrorReason(replyErr);
                 if (

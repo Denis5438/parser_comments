@@ -7,6 +7,12 @@ import {
   KeywordMatchType,
 } from '../types.js';
 
+const INVISIBLE_CHARS_RE = /[\u200B\u200C\u2060\u00AD\uFEFF]/g;
+
+type CompiledKeywordMatcher =
+  | { type: 'literal'; value: string }
+  | { type: 'regex'; regex: RegExp };
+
 export class DeduplicationService {
   /**
    * Заменяет межсловные дефисы и тире на пробел ("Иван-поле" -> "Иван поле")
@@ -28,7 +34,7 @@ export class DeduplicationService {
       .normalize('NFC')
       .replace(/ё/g, 'е')
       .replace(/Ё/g, 'е')
-      .replace(/[\u200B\u200C\uFEFF]/g, '')
+      .replace(INVISIBLE_CHARS_RE, '')
       .trim()
       .replace(
         /^[\s!?,.:;«»"“”‘’'—–\-\u2212…/\\()\[\]{}#*~`]+|[\s!?,.:;«»"“”‘’'—–\-\u2212…/\\()\[\]{}#*~`]+$/gu,
@@ -46,20 +52,36 @@ export class DeduplicationService {
       .normalize('NFC')
       .replace(/ё/g, 'е')
       .replace(/Ё/g, 'е')
-      .replace(/[\u200B\u200C\uFEFF]/g, '');
+      .replace(INVISIBLE_CHARS_RE, '');
     return this.normalizeInterWordSeparators(base).toLowerCase();
   }
 
   /**
-   * Проверяет вхождение ключевого слова с учетом честных границ слов (Unicode word boundaries)
+   * Компилирует матчеры ключевых слов с учетом Unicode word boundaries один раз на запуск
    */
-  private matchesWordBoundary(text: string, cleanKeyword: string): boolean {
-    if (!/[\p{L}\p{N}]/u.test(cleanKeyword)) {
-      return text.includes(cleanKeyword);
-    }
-    const escapedWord = cleanKeyword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const regex = new RegExp(`(^|[^\\p{L}\\p{N}])${escapedWord}([^\\p{L}\\p{N}]|$)`, 'u');
-    return regex.test(text);
+  private compileKeywordMatchers(cleanKeywords: string[]): CompiledKeywordMatcher[] {
+    return cleanKeywords.map((cleanKeyword) => {
+      if (!/[\p{L}\p{N}]/u.test(cleanKeyword)) {
+        return { type: 'literal', value: cleanKeyword };
+      }
+      const escapedWord = cleanKeyword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return {
+        type: 'regex',
+        regex: new RegExp(`(^|[^\\p{L}\\p{N}])${escapedWord}([^\\p{L}\\p{N}]|$)`, 'u'),
+      };
+    });
+  }
+
+  private matchesAnyCompiledKeyword(text: string, matchers: CompiledKeywordMatcher[]): boolean {
+    return matchers.some((matcher) =>
+      matcher.type === 'literal' ? text.includes(matcher.value) : matcher.regex.test(text)
+    );
+  }
+
+  private formatKeywordList(keywords?: string[]): string {
+    if (!keywords || keywords.length === 0) return '';
+    if (keywords.length <= 5) return keywords.join(' / ');
+    return `${keywords.slice(0, 5).join(' / ')} и др.`;
   }
 
   private getSafeTimestamp(date: Date | unknown): number {
@@ -120,7 +142,7 @@ export class DeduplicationService {
             if (cleaned.length > 0) return cleaned;
             return k
               .normalize('NFC')
-              .replace(/[\u200B\u200C\uFEFF]/g, '')
+              .replace(INVISIBLE_CHARS_RE, '')
               .trim()
               .toLowerCase();
           })
@@ -128,14 +150,27 @@ export class DeduplicationService {
       : [];
 
     const hasKeywords = cleanKeywords.length > 0;
+    const exactKeywordSet = hasKeywords ? new Set<string>(cleanKeywords) : null;
+    const keywordMatchers = hasKeywords ? this.compileKeywordMatchers(cleanKeywords) : [];
+    const keywordsLabel = this.formatKeywordList(keywords);
 
     // 1. Фильтруем ответы в ветках, если они отключены
     const filteredComments = includeReplies
       ? rawComments
       : rawComments.filter((c) => !c.isReply);
 
+    // 1b. Удаляем дубликаты по непустому commentId (на случай пересечения страниц пагинации)
+    const seenCommentIds = new Set<string>();
+    const uniqueFilteredComments = filteredComments.filter((c) => {
+      const id = typeof c.commentId === 'string' ? c.commentId.trim() : '';
+      if (!id) return true;
+      if (seenCommentIds.has(id)) return false;
+      seenCommentIds.add(id);
+      return true;
+    });
+
     // 2. Сортируем все комментарии строго по времени публикации (хронологически, с защитой от Invalid Date)
-    const sortedComments = [...filteredComments].sort((a, b) =>
+    const sortedComments = [...uniqueFilteredComments].sort((a, b) =>
       this.compareCommentsChronologically(a, b)
     );
 
@@ -166,22 +201,22 @@ export class DeduplicationService {
                 ? cleaned
                 : c.commentText
                     .normalize('NFC')
-                    .replace(/[\u200B\u200C\uFEFF]/g, '')
+                    .replace(INVISIBLE_CHARS_RE, '')
                     .trim()
                     .toLowerCase();
-            return candidate.length > 0 && cleanKeywords.includes(candidate);
+            return candidate.length > 0 && exactKeywordSet!.has(candidate);
           });
 
           if (eligibleComments.length === 0) {
             // Проверяем, встречалось ли хоть одно слово среди другого текста
             const containsAny = userComments.some((c) => {
               const normalized = this.normalizeForSearch(c.commentText);
-              return cleanKeywords.some((k) => this.matchesWordBoundary(normalized, k));
+              return this.matchesAnyCompiledKeyword(normalized, keywordMatchers);
             });
 
             const reason = containsAny
-              ? `Содержит лишний текст (требовалось строго одно из кодовых слов: ${keywords?.join(' / ')})`
-              : `Не содержит ни одного из кодовых слов (${keywords?.join(' / ')})`;
+              ? `Содержит лишний текст (требовалось строго одно из кодовых слов: ${keywordsLabel})`
+              : `Не содержит ни одного из кодовых слов (${keywordsLabel})`;
 
             duplicates.push({
               userId: author.userId,
@@ -200,7 +235,7 @@ export class DeduplicationService {
           // Мягкий режим: любое из слов списка может быть в любом месте текста с учетом границ слов
           eligibleComments = userComments.filter((c) => {
             const normalized = this.normalizeForSearch(c.commentText);
-            return cleanKeywords.some((k) => this.matchesWordBoundary(normalized, k));
+            return this.matchesAnyCompiledKeyword(normalized, keywordMatchers);
           });
 
           if (eligibleComments.length === 0) {
@@ -209,7 +244,7 @@ export class DeduplicationService {
               username: author.username,
               profileUrl: author.profileUrl,
               totalComments: commentCount,
-              reason: `Не содержит ни одного из кодовых слов (${keywords?.join(' / ')})`,
+              reason: `Не содержит ни одного из кодовых слов (${keywordsLabel})`,
               comments: userComments.map((c) => ({
                 text: c.commentText,
                 createdAt: c.createdAt,

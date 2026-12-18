@@ -1,5 +1,6 @@
 import { Bot, InlineKeyboard, InputFile } from 'grammy';
 import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
 import { config, validateConfig } from './config.js';
 import {
   Platform,
@@ -28,7 +29,12 @@ function escapeHtml(str: string): string {
 const TELEGRAM_MAX_LENGTH = 4096;
 const TELEGRAM_CAPTION_MAX_LENGTH = 1024;
 const SESSION_TTL_MS = 6 * 60 * 60 * 1000; // 6 часов
+const SESSION_CLEANUP_INTERVAL_MS = 15 * 60 * 1000; // 15 минут
 const MAX_SESSIONS = 200;
+const SCRAPE_TIMEOUT_MS = 10 * 60 * 1000; // 10 минут
+const MAX_KEYWORDS = 200;
+const MAX_KEYWORD_LENGTH = 150;
+const MAX_TELEGRAM_FILE_BYTES = 49 * 1024 * 1024; // 49 МБ (лимит Bot API ~50 МБ)
 
 const SCRAPING_LOCK_ALERT =
   '⏳ Идет сбор комментариев. Дождитесь окончания перед изменением настроек.';
@@ -176,6 +182,53 @@ function getOpenHtmlTags(fragment: string): Array<{ name: string; openTag: strin
   return stack;
 }
 
+/** Безопасное разбиение простого текста без HTML-тегов и без разрыва суррогатных пар */
+function splitPlainText(plain: string, maxLen: number = TELEGRAM_MAX_LENGTH): string[] {
+  if (plain.length <= maxLen) return [plain];
+  const chunks: string[] = [];
+  let remaining = plain;
+  while (remaining.length > 0) {
+    if (remaining.length <= maxLen) {
+      chunks.push(remaining);
+      break;
+    }
+    let splitAt = remaining.lastIndexOf('\n', maxLen);
+    if (splitAt <= 0) {
+      splitAt = remaining.lastIndexOf(' ', maxLen);
+    }
+    if (splitAt <= 0) {
+      splitAt = maxLen;
+    }
+    if (splitAt > 0 && splitAt < remaining.length) {
+      const code = remaining.charCodeAt(splitAt - 1);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        splitAt -= 1;
+      }
+    }
+    if (splitAt <= 0) {
+      splitAt = Math.min(remaining.length, maxLen);
+    }
+    chunks.push(remaining.slice(0, splitAt));
+    let rest = remaining.slice(splitAt);
+    if (rest.startsWith('\n') || rest.startsWith(' ')) {
+      rest = rest.slice(1);
+    }
+    remaining = rest;
+  }
+  return chunks;
+}
+
+/** Обрезает кодовое слово до maxLen без разрыва суррогатных пар (без добавления "...") */
+function capKeywordLength(keyword: string, maxLen: number): string {
+  if (keyword.length <= maxLen) return keyword;
+  let end = maxLen;
+  const code = keyword.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) {
+    end -= 1;
+  }
+  return keyword.slice(0, end).trim();
+}
+
 /** Split a message into chunks that fit Telegram's 4096 char limit without breaking HTML tags */
 function splitMessage(text: string, maxLen: number = TELEGRAM_MAX_LENGTH): string[] {
   if (text.length <= maxLen) return [text];
@@ -207,9 +260,19 @@ function splitMessage(text: string, maxLen: number = TELEGRAM_MAX_LENGTH): strin
       .map((t) => `</${t.name}>`)
       .join('');
 
-    // Если закрывающие теги все же превысили maxLen, откатываем splitAt
-    if (chunk.length + closingSuffix.length > maxLen && splitAt > closingSuffix.length + 1) {
-      splitAt = adjustSplitIndex(remaining, maxLen - closingSuffix.length, maxLen);
+    // Ограниченный цикл сжатия: гарантируем (chunk + closingSuffix).length <= maxLen
+    let shrinkAttempts = 0;
+    while (chunk.length + closingSuffix.length > maxLen && splitAt > 1 && shrinkAttempts < 16) {
+      shrinkAttempts++;
+      const target = Math.max(
+        1,
+        Math.min(splitAt - 1, maxLen - closingSuffix.length - (shrinkAttempts > 1 ? shrinkAttempts : 0))
+      );
+      const candidateSplit = adjustSplitIndex(remaining, target, target);
+      splitAt =
+        candidateSplit < splitAt
+          ? candidateSplit
+          : Math.max(1, splitAt - Math.max(1, chunk.length + closingSuffix.length - maxLen));
       chunk = remaining.slice(0, splitAt);
       openTags = getOpenHtmlTags(chunk);
       closingSuffix = openTags
@@ -219,6 +282,10 @@ function splitMessage(text: string, maxLen: number = TELEGRAM_MAX_LENGTH): strin
         .join('');
     }
 
+    if (chunk.length + closingSuffix.length > maxLen) {
+      return splitPlainText(stripHtmlTags(text), maxLen);
+    }
+
     chunks.push(chunk + closingSuffix);
 
     let rest = remaining.slice(splitAt);
@@ -226,10 +293,10 @@ function splitMessage(text: string, maxLen: number = TELEGRAM_MAX_LENGTH): strin
       rest = rest.slice(1);
     }
     const reopenPrefix = openTags.map((t) => t.openTag).join('');
-    let nextRemaining = rest.length > 0 ? reopenPrefix + rest : '';
-    if (nextRemaining.length >= remaining.length && rest.length > 0) {
-      // Гарантируем уменьшение remaining, чтобы не зациклиться на длинных/незакрытых тегах
-      nextRemaining = remaining.slice(Math.max(1, splitAt));
+    const nextRemaining = rest.length > 0 ? reopenPrefix + rest : '';
+    if (rest.length > 0 && nextRemaining.length >= remaining.length) {
+      // Не отбрасываем reopenPrefix (чтобы не оставлять осиротевшие закрывающие теги)
+      return splitPlainText(stripHtmlTags(text), maxLen);
     }
     remaining = nextRemaining;
   }
@@ -312,23 +379,49 @@ function buildScrapeErrorMessage(error: any, scrapedPlatform: Platform): string 
 
   const is429 =
     httpStatus === 429 ||
-    /\b429\b/.test(rawMessage) ||
-    lowerMessage.includes('too many requests');
+    /status(?:\s+code)?\s*:?\s*429|\bhttp\s+429\b|too many requests/i.test(rawMessage);
 
-  if (
-    errorCode === 29 ||
-    errorCode === 'RATE_LIMIT' ||
-    lowerMessage.includes('rate limit reached')
-  ) {
-    return '⚠️ <b>Лимит запросов к VK API исчерпан</b> на сегодня. Платформа VK временно ограничивает выгрузку. Пожалуйста, повторите сбор завтра.';
+  if (error?.name === 'AbortError' || lowerMessage.includes('scrape timeout')) {
+    return (
+      '⏱️ <b>Превышено время ожидания сбора комментариев (10 минут).</b>\n\n' +
+      'Публикация может быть слишком большой или платформа отвечает слишком медленно. Попробуйте повторить попытку позже.'
+    );
   }
 
-  if (errorCode === 15 || errorCode === 'ACCESS_DENIED') {
-    return '🔒 <b>Ошибка доступа</b>: запись или сообщество закрыто, либо доступ к комментариям ограничен.';
-  }
+  if (scrapedPlatform === 'vk') {
+    if (
+      errorCode === 29 ||
+      errorCode === 'RATE_LIMIT' ||
+      lowerMessage.includes('rate limit reached')
+    ) {
+      return '⚠️ <b>Лимит запросов к VK API исчерпан</b> на сегодня. Платформа VK временно ограничивает выгрузку. Пожалуйста, повторите сбор завтра.';
+    }
 
-  if (errorCode === 212 || errorCode === 'ACCESS_TO_COMMENTS_DENIED') {
-    return '🚫 <b>Комментарии отключены</b> автором к этой публикации.';
+    if (errorCode === 15 || errorCode === 'ACCESS_DENIED') {
+      return '🔒 <b>Ошибка доступа ВКонтакте</b>: запись или сообщество закрыто, либо доступ к комментариям ограничен.';
+    }
+
+    if (errorCode === 212 || errorCode === 'ACCESS_TO_COMMENTS_DENIED') {
+      return '🚫 <b>Комментарии отключены</b> автором к этой публикации ВКонтакте.';
+    }
+
+    if (
+      errorCode === 28 ||
+      errorCode === 'APP_AUTH' ||
+      lowerMessage.includes('application authorization failed')
+    ) {
+      return (
+        '🔑 <b>Ограничение сервисного ключа VK API (ошибка 28).</b>\n\n' +
+        'Если видео не найдено на стене сообщества с помощью сервисного ключа, отправьте прямую ссылку на запись на стене (например, <code>https://vk.com/wall-...</code>).'
+      );
+    }
+
+    if (errorCode === 5 || errorCode === 'AUTH') {
+      return (
+        '🔑 <b>Ошибка авторизации VK API (ошибка 5).</b>\n\n' +
+        'Проверьте корректность и срок действия переменной окружения <code>VK_SERVICE_TOKEN</code>.'
+      );
+    }
   }
 
   if (scrapedPlatform === 'youtube') {
@@ -421,7 +514,6 @@ interface UserSession {
   keywordMatchType: KeywordMatchType;
   awaitingKeywordInput?: boolean;
   lastResult?: DeduplicationResult;
-  lastReportPath?: string;
   isScraping?: boolean;
   isPickingWinner?: boolean;
   pickedWinnerNumbers?: Set<number>;
@@ -460,7 +552,13 @@ export function createBot(): Bot {
     console.warn(`[ВНИМАНИЕ] Не заполнены переменные окружения: ${missing.join(', ')}`);
   }
 
-  const bot = new Bot(config.telegramBotToken || 'DUMMY_TOKEN_FOR_BUILD');
+  const bot = new Bot(config.telegramBotToken || 'DUMMY_TOKEN_FOR_BUILD', {
+    client: { timeoutSeconds: 40 },
+  });
+
+  // Периодическая очистка устаревших сессий (не блокирует выход процесса)
+  const sessionCleanupTimer = setInterval(cleanupExpiredSessions, SESSION_CLEANUP_INTERVAL_MS);
+  sessionCleanupTimer.unref();
 
   // Глобальный обработчик ошибок (чтобы бот НИКОГДА не падал и не молчал без следа)
   bot.catch(async (err: any) => {
@@ -498,7 +596,7 @@ export function createBot(): Bot {
     htmlText: string,
     extraOptions: Record<string, any> = {}
   ): Promise<void> {
-    const { reply_markup, ...baseOptions } = extraOptions;
+    const { reply_markup, parse_mode: _ignoredParseMode, ...baseOptions } = extraOptions;
     const chunks = splitMessage(htmlText);
 
     for (let i = 0; i < chunks.length; i++) {
@@ -517,7 +615,7 @@ export function createBot(): Bot {
         if (!isTelegramHtmlParseError(err)) {
           throw err;
         }
-        const plainChunks = splitMessage(stripHtmlTags(chunks[i]));
+        const plainChunks = splitPlainText(stripHtmlTags(chunks[i]));
         for (let j = 0; j < plainChunks.length; j++) {
           const isLastPlain = isLast && j === plainChunks.length - 1;
           await ctx.reply(plainChunks[j], {
@@ -695,9 +793,9 @@ export function createBot(): Bot {
     await ctx.reply(KEYWORD_PROMPT_HTML, { parse_mode: 'HTML' });
   });
 
-  // Обработка текстовых сообщений
-  bot.on('message:text', async (ctx) => {
-    const text = ctx.message.text.trim();
+  // Обработка текстовых сообщений и подписей к медиа
+  bot.on(['message:text', 'message:caption'], async (ctx) => {
+    const text = (ctx.message.text ?? ctx.message.caption ?? '').trim();
     const session = sessions.get(ctx.chat.id);
 
     // Если бот ожидал ввод ключевых слов от пользователя
@@ -711,23 +809,37 @@ export function createBot(): Bot {
       }
 
       // Разбиваем строго по переводу строки (\n)
-      const lines = text
+      const rawLines = text
         .split('\n')
         .map((l) => l.trim())
         .filter((l) => l.length > 0);
 
+      const lowerSingle = rawLines.length === 1 ? rawLines[0].toLowerCase() : '';
       if (
-        lines.length === 1 &&
-        (lines[0] === '0' ||
-          lines[0].toLowerCase() === 'сброс' ||
-          lines[0].toLowerCase() === 'отмена' ||
-          lines[0].toLowerCase() === 'все')
+        rawLines.length === 1 &&
+        (rawLines[0] === '0' ||
+          lowerSingle === 'сброс' ||
+          lowerSingle === 'отмена' ||
+          lowerSingle === 'все' ||
+          lowerSingle === 'всё')
       ) {
         session.keywords = undefined;
         await ctx.reply('✅ Фильтр по словам сброшен: собираем <b>все</b> комментарии.', {
           parse_mode: 'HTML',
         });
+      } else if (rawLines.length === 0) {
+        await ctx.reply('⚠️ Список кодовых слов пуст. Настройки фильтра не изменены.');
       } else {
+        const wasCountTruncated = rawLines.length > MAX_KEYWORDS;
+        let truncatedWordCount = 0;
+        const lines = rawLines.slice(0, MAX_KEYWORDS).map((word) => {
+          if (word.length > MAX_KEYWORD_LENGTH) {
+            truncatedWordCount++;
+            return capKeywordLength(word, MAX_KEYWORD_LENGTH);
+          }
+          return word;
+        });
+
         session.keywords = lines;
         session.keywordMatchType = 'exact'; // По умолчанию строгое совпадение
 
@@ -749,9 +861,25 @@ export function createBot(): Bot {
         const overflowNotice =
           hiddenCount > 0 ? `\n  <i>...и еще ${hiddenCount} слов(а)</i>` : '';
 
+        const truncationNotices: string[] = [];
+        if (wasCountTruncated) {
+          truncationNotices.push(
+            `сохранены первые ${MAX_KEYWORDS} из ${rawLines.length} слов`
+          );
+        }
+        if (truncatedWordCount > 0) {
+          truncationNotices.push(
+            `усечены ${truncatedWordCount} слов(а) длиннее ${MAX_KEYWORD_LENGTH} символов`
+          );
+        }
+        const truncationWarning =
+          truncationNotices.length > 0
+            ? `\n\n⚠️ <i>Применены ограничения: ${truncationNotices.join('; ')}.</i>`
+            : '';
+
         const confirmMsg =
           `✅ Установлены кодовые слова (${lines.length} шт.):\n` +
-          `${previewLines.join('\n')}${overflowNotice}\n\n` +
+          `${previewLines.join('\n')}${overflowNotice}${truncationWarning}\n\n` +
           `По умолчанию включен режим: <b>«🎯 Строго точное совпадение»</b> (комментарий должен быть равен любому из этих слов без лишнего текста).`;
 
         await replyHtmlSafe(ctx, confirmMsg);
@@ -906,6 +1034,11 @@ export function createBot(): Bot {
 
       void (async () => {
         let statusMsg: any = null;
+        const abortController = new AbortController();
+        const scrapeTimer = setTimeout(() => {
+          abortController.abort(new Error('scrape timeout'));
+        }, SCRAPE_TIMEOUT_MS);
+        scrapeTimer.unref?.();
 
         try {
           statusMsg = await ctx.reply('⏳ <b>Инициализация подключения к платформе...</b>', {
@@ -932,34 +1065,28 @@ export function createBot(): Bot {
 
           console.log(`[BOT] Старт сбора: URL=${scrapeConfig.url}, платформа=${scrapeConfig.platform}`);
 
+          const scrapingOptions = {
+            includeReplies: scrapeConfig.includeReplies,
+            keywords: scrapeConfig.keywords,
+            keywordMatchType: scrapeConfig.keywordMatchType,
+            onProgress,
+            signal: abortController.signal,
+          };
+
           if (scrapeConfig.platform === 'youtube') {
-            rawComments = await youtubeScraper.fetchComments(scrapeConfig.url, {
-              includeReplies: scrapeConfig.includeReplies,
-              keywords: scrapeConfig.keywords,
-              keywordMatchType: scrapeConfig.keywordMatchType,
-              onProgress,
-            });
+            rawComments = await youtubeScraper.fetchComments(scrapeConfig.url, scrapingOptions);
           } else if (scrapeConfig.platform === 'vk') {
-            rawComments = await vkScraper.fetchComments(scrapeConfig.url, {
-              includeReplies: scrapeConfig.includeReplies,
-              keywords: scrapeConfig.keywords,
-              keywordMatchType: scrapeConfig.keywordMatchType,
-              onProgress,
-            });
+            rawComments = await vkScraper.fetchComments(scrapeConfig.url, scrapingOptions);
           } else if (scrapeConfig.platform === 'dzen') {
-            rawComments = await dzenScraper.fetchComments(scrapeConfig.url, {
-              includeReplies: scrapeConfig.includeReplies,
-              keywords: scrapeConfig.keywords,
-              keywordMatchType: scrapeConfig.keywordMatchType,
-              onProgress,
-            });
+            rawComments = await dzenScraper.fetchComments(scrapeConfig.url, scrapingOptions);
           } else if (scrapeConfig.platform === 'instagram') {
-            rawComments = await instagramScraper.fetchComments(scrapeConfig.url, {
-              includeReplies: scrapeConfig.includeReplies,
-              keywords: scrapeConfig.keywords,
-              keywordMatchType: scrapeConfig.keywordMatchType,
-              onProgress,
-            });
+            rawComments = await instagramScraper.fetchComments(scrapeConfig.url, scrapingOptions);
+          }
+
+          if (abortController.signal.aborted) {
+            const timeoutErr = new Error('scrape timeout');
+            timeoutErr.name = 'AbortError';
+            throw timeoutErr;
           }
 
           console.log(`[BOT] Собрано сырых комментариев: ${rawComments.length}`);
@@ -1000,17 +1127,44 @@ export function createBot(): Bot {
             scrapeConfig.keywords,
             scrapeConfig.keywordMatchType
           );
-          session.lastResult = deduplicationResult;
-          session.pickedWinnerNumbers = new Set<number>();
+          const duplicatesCount = deduplicationResult.duplicates.length;
 
           // 2. Генерация Excel-отчета
           const excelFilePath = await excelService.generateReport(
             deduplicationResult,
             scrapeConfig.url
           );
-          session.lastReportPath = excelFilePath;
 
-          // 3. Отправляем документ Excel пользователю (лимит caption Telegram <= 1024)
+          // Освобождаем тяжелый массив duplicates из RAM после записи Excel-файла
+          session.lastResult = {
+            ...deduplicationResult,
+            duplicates: [],
+          };
+          session.pickedWinnerNumbers = new Set<number>();
+
+          // 3. Проверка лимита размера файла Telegram (~50 МБ) и отправка документа
+          const fileStat = await fs.stat(excelFilePath);
+          if (fileStat.size > MAX_TELEGRAM_FILE_BYTES) {
+            await fs.unlink(excelFilePath).catch(() => {});
+            const sizeMb = (fileStat.size / (1024 * 1024)).toFixed(1);
+            const tooBigMsg =
+              `⚠️ <b>Сформированный файл слишком большой (${sizeMb} МБ).</b>\n\n` +
+              'Telegram Bot API позволяет отправлять файлы не больше 50 МБ. ' +
+              'Попробуйте сузить выборку (например, задайте кодовые слова или отключите ветки комментариев).';
+            try {
+              if (statusMsg) {
+                await ctx.api.editMessageText(chatId, statusMsg.message_id, tooBigMsg, {
+                  parse_mode: 'HTML',
+                });
+              } else {
+                await replyHtmlSafe(ctx, tooBigMsg);
+              }
+            } catch {
+              await replyHtmlSafe(ctx, tooBigMsg);
+            }
+            return;
+          }
+
           let wordCaption = '';
           if (scrapeConfig.keywords && scrapeConfig.keywords.length > 0) {
             const wordsStr = scrapeConfig.keywords.slice(0, 3).join(', ');
@@ -1026,9 +1180,26 @@ export function createBot(): Bot {
             TELEGRAM_CAPTION_MAX_LENGTH
           );
 
-          await ctx.replyWithDocument(new InputFile(excelFilePath), {
-            caption,
-          });
+          try {
+            await ctx.replyWithDocument(new InputFile(excelFilePath), {
+              caption,
+            });
+          } catch (uploadErr: any) {
+            console.error('[BOT] Ошибка отправки Excel-документа:', uploadErr);
+            const uploadErrMsg =
+              '⚠️ <b>Сбор и обработка завершились, но не удалось отправить Excel-файл в Telegram.</b>\n\n' +
+              'Попробуйте повторить позже.' +
+              (uploadErr?.message
+                ? `\n\n<i>Детали: ${escapeAndCapHtml(String(uploadErr.message), 300, 900)}</i>`
+                : '');
+            await replyHtmlSafe(ctx, uploadErrMsg);
+            try {
+              if (statusMsg) {
+                await ctx.api.deleteMessage(chatId, statusMsg.message_id);
+              }
+            } catch {}
+            return;
+          }
 
           // 4. Формируем итоговую статистику
           let wordStat = '';
@@ -1055,7 +1226,7 @@ export function createBot(): Bot {
             `• Уникальных пользователей: <b>${deduplicationResult.uniqueAuthorsCount}</b>\n` +
             wordStat +
             `• <b>Валидных участников (получили номера): ${deduplicationResult.participants.length}</b>\n` +
-            `• Отсеяно дубликатов / не по правилам: <b>${deduplicationResult.duplicates.length}</b>\n\n` +
+            `• Отсеяно дубликатов / не по правилам: <b>${duplicatesCount}</b>\n\n` +
             `📋 <i>Подробная таблица с номерами и отчетом по исключенным прикреплена выше.</i>\n\n` +
             `Вы можете определить победителя прямо сейчас:`;
 
@@ -1078,24 +1249,30 @@ export function createBot(): Bot {
           const errorMessage = buildScrapeErrorMessage(error, scrapeConfig.platform);
 
           try {
-            if (statusMsg) {
+            if (statusMsg && errorMessage.length <= TELEGRAM_MAX_LENGTH) {
               try {
-                await ctx.api.editMessageText(
-                  chatId,
-                  statusMsg.message_id,
-                  truncateText(errorMessage, TELEGRAM_MAX_LENGTH),
-                  { parse_mode: 'HTML' }
-                );
+                await ctx.api.editMessageText(chatId, statusMsg.message_id, errorMessage, {
+                  parse_mode: 'HTML',
+                });
               } catch {
                 await replyHtmlSafe(ctx, errorMessage);
+                try {
+                  await ctx.api.deleteMessage(chatId, statusMsg.message_id);
+                } catch {}
               }
             } else {
               await replyHtmlSafe(ctx, errorMessage);
+              if (statusMsg) {
+                try {
+                  await ctx.api.deleteMessage(chatId, statusMsg.message_id);
+                } catch {}
+              }
             }
           } catch (notifyErr) {
             console.error('[BOT] Не удалось отправить сообщение об ошибке:', notifyErr);
           }
         } finally {
+          clearTimeout(scrapeTimer);
           session.isScraping = false;
           session.updatedAt = Date.now();
           cleanupExpiredSessions();
@@ -1120,6 +1297,15 @@ export function createBot(): Bot {
       return;
     }
 
+    if (session.isScraping) {
+      await safeAnswerCallback(
+        ctx,
+        '⏳ Идет сбор комментариев. Дождитесь окончания перед выбором победителя.',
+        true
+      );
+      return;
+    }
+
     // Defect 2.4: Debounce/locking to prevent double-click race condition
     if (session.isPickingWinner) {
       await safeAnswerCallback(ctx, '⏳ Определение победителя уже выполняется...');
@@ -1129,16 +1315,18 @@ export function createBot(): Bot {
     session.updatedAt = Date.now();
 
     try {
-      const participants = session.lastResult.participants;
+      const resultRef = session.lastResult;
+      const participants = resultRef.participants;
       if (!session.pickedWinnerNumbers) {
         session.pickedWinnerNumbers = new Set<number>();
       }
+      const winnerSet = session.pickedWinnerNumbers;
 
-      let available = participants.filter((p) => !session.pickedWinnerNumbers!.has(p.number));
+      let available = participants.filter((p) => !winnerSet.has(p.number));
       let startedNewRound = false;
 
       if (available.length === 0) {
-        session.pickedWinnerNumbers.clear();
+        winnerSet.clear();
         available = participants;
         startedNewRound = true;
       }
@@ -1158,6 +1346,12 @@ export function createBot(): Bot {
         ? escapeAndCapHtml(winner.profileUrl, 300, 600)
         : 'не указан';
       const safeCommentText = escapeAndCapHtml(winner.commentText, 1000, 2200);
+      const formattedCreatedAt =
+        winner.createdAt instanceof Date && !Number.isNaN(winner.createdAt.getTime())
+          ? winner.createdAt.toLocaleString('ru-RU', {
+              timeZone: 'Europe/Moscow',
+            })
+          : '—';
 
       // Defect 2.1: HTML escaping for winner announcement dynamic fields
       const winnerText =
@@ -1167,9 +1361,7 @@ export function createBot(): Bot {
         `👤 <b>Участник:</b> ${safeUsername}\n` +
         `🔗 <b>Профиль:</b> ${safeProfileUrl}\n` +
         `💬 <b>Комментарий:</b> «<i>${safeCommentText}</i>»\n` +
-        `📅 <b>Дата публикации:</b> ${winner.createdAt.toLocaleString('ru-RU', {
-          timeZone: 'Europe/Moscow',
-        })}\n\n` +
+        `📅 <b>Дата публикации:</b> ${formattedCreatedAt}\n\n` +
         `<i>(Победитель выбран случайно из диапазона 1...${participants.length})</i>`;
 
       const nextKeyboard = new InlineKeyboard().text(
@@ -1182,7 +1374,9 @@ export function createBot(): Bot {
         link_preview_options: { is_disabled: true },
       });
 
-      session.pickedWinnerNumbers.add(winner.number);
+      if (session.lastResult === resultRef) {
+        winnerSet.add(winner.number);
+      }
     } finally {
       setTimeout(() => {
         session.isPickingWinner = false;

@@ -107,9 +107,10 @@ async function runTests() {
     // 6. Тест метода POST (Method Not Allowed)
     const postRes = await request(server, `http://127.0.0.1:${testPort}/ping`, 'POST');
     assert.strictEqual(postRes.status, 405, 'POST должен отдавать 405');
-    console.log('✅ POST /ping -> 405 Method Not Allowed');
+    assert.strictEqual(String(postRes.headers?.allow || postRes.headers?.Allow || ''), 'GET, HEAD', '405 должен содержать Allow: GET, HEAD');
+    console.log('✅ POST /ping -> 405 Method Not Allowed (Allow: GET, HEAD)');
 
-    // 7. Тест деградации /health при callback isHealthy() === false
+    // 7. Тест деградации /health и /ping при callback isHealthy() === false
     const degradedServer = await startHealthServer(testPort + 1, () => false);
     try {
       const degradedRes = await request(degradedServer, `http://127.0.0.1:${testPort + 1}/health`);
@@ -117,6 +118,11 @@ async function runTests() {
       const degradedJson = JSON.parse(degradedRes.body);
       assert.strictEqual(degradedJson.status, 'degraded');
       console.log('✅ GET /health (degraded) -> 503 JSON { status: "degraded" }');
+
+      const degradedPingRes = await request(degradedServer, `http://127.0.0.1:${testPort + 1}/ping`);
+      assert.strictEqual(degradedPingRes.status, 503, 'При isHealthy()=false /ping должен возвращать 503');
+      assert.strictEqual(degradedPingRes.body, 'degraded');
+      console.log('✅ GET /ping (degraded) -> 503 "degraded"');
     } finally {
       await stopHealthServer(degradedServer);
     }

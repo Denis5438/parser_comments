@@ -18,9 +18,82 @@ const RESERVED_SHORTCODE_SEGMENTS = new Set([
 ]);
 
 const MAX_PAGE_RETRIES = 3;
-const REQUEST_PACING_MS = 200;
+const REQUEST_PACING_MS = 400;
+
+const SOFT_BLOCK_KEYWORDS = [
+  'feedback_required',
+  'sentry_block',
+  'user_has_logged_out',
+  'please wait a few minutes',
+  'spam',
+] as const;
 
 export class InstagramScraper {
+  private throwIfAborted(signal?: AbortSignal): void {
+    if (signal?.aborted) {
+      const err: any = new Error('Сбор комментариев Instagram отменён.');
+      err.name = 'AbortError';
+      throw err;
+    }
+  }
+
+  private parseRetryAfterMs(headers: any): number | null {
+    const raw = headers?.['retry-after'] ?? headers?.['Retry-After'];
+    if (raw === undefined || raw === null || raw === '') return null;
+    const str = String(raw).trim();
+    if (/^\d+(\.\d+)?$/.test(str)) {
+      const ms = Math.round(Number(str) * 1000);
+      return Number.isFinite(ms) ? Math.max(0, Math.min(ms, 30000)) : null;
+    }
+    const parsedDate = Date.parse(str);
+    if (!Number.isNaN(parsedDate)) {
+      const delta = parsedDate - Date.now();
+      return Math.max(0, Math.min(delta, 30000));
+    }
+    return null;
+  }
+
+  private parseCreatedAt(rawCreatedAt: unknown, baseNow: number): Date {
+    if (rawCreatedAt === undefined || rawCreatedAt === null || rawCreatedAt === '') {
+      return new Date(baseNow);
+    }
+    const num = typeof rawCreatedAt === 'number' ? rawCreatedAt : Number(rawCreatedAt);
+    if (Number.isFinite(num) && num > 0) {
+      const d = new Date(num * 1000);
+      if (!Number.isNaN(d.getTime())) {
+        return d;
+      }
+    }
+    return new Date(baseNow);
+  }
+
+  private buildAuthGuidance(context: string): string {
+    if (config.instagramSessionId) {
+      return `${context} Возможно, указанный INSTAGRAM_SESSION_ID устарел или истёк — обновите его в файле .env.`;
+    }
+    return `${context} Укажите INSTAGRAM_SESSION_ID в файле .env для авторизованного сбора.`;
+  }
+
+  private detectSoftBlock(payload: any): string | null {
+    if (!payload || typeof payload !== 'object') return null;
+    if (payload.spam === true) return 'spam';
+    const combined = [
+      payload.message,
+      payload.error_type,
+      payload.feedback_title,
+      payload.feedback_message,
+    ]
+      .filter((v) => typeof v === 'string')
+      .join(' ')
+      .toLowerCase();
+
+    for (const kw of SOFT_BLOCK_KEYWORDS) {
+      if (combined.includes(kw)) {
+        return kw;
+      }
+    }
+    return null;
+  }
   /**
    * Преобразует короткий код (shortcode) Инстаграма в числовой Media ID
    */
@@ -80,7 +153,7 @@ export class InstagramScraper {
   /**
    * Асинхронно определяет shortcode, разворачивая мобильные ссылки /share/... по редиректам
    */
-  public async resolveShortcode(url: string): Promise<string | null> {
+  public async resolveShortcode(url: string, signal?: AbortSignal): Promise<string | null> {
     const direct = this.extractShortcode(url);
     if (direct) {
       return direct;
@@ -104,6 +177,7 @@ export class InstagramScraper {
       return null;
     }
 
+    this.throwIfAborted(signal);
     try {
       const headers: Record<string, string> = {
         'User-Agent':
@@ -119,6 +193,7 @@ export class InstagramScraper {
         headers,
         timeout: 15000,
         maxRedirects: 5,
+        signal,
       });
 
       const finalUrl = res.request?.res?.responseUrl || res.headers?.location || res.config?.url;
@@ -138,9 +213,28 @@ export class InstagramScraper {
         }
       }
     } catch (err: any) {
+      if (err?.name === 'AbortError' || err?.name === 'CanceledError' || signal?.aborted) {
+        this.throwIfAborted(signal);
+      }
       const redirectLocation = err?.response?.headers?.location;
       if (typeof redirectLocation === 'string') {
         return this.extractShortcodeFromRedirectTarget(redirectLocation);
+      }
+      const status = err?.response?.status || err?.status;
+      if (status === 429) {
+        const rateErr: any = new Error(
+          'Instagram временно ограничил запросы при раскрытии ссылки (HTTP 429 Too Many Requests). Повторите попытку позже.'
+        );
+        rateErr.status = 429;
+        throw rateErr;
+      }
+      if (!err?.response || (typeof status === 'number' && status >= 500)) {
+        const netErr: any = new Error(
+          `Ошибка сети при раскрытии короткой ссылки Instagram: ${err?.message || err}`
+        );
+        if (status) netErr.status = status;
+        if (err?.code) netErr.code = err.code;
+        throw netErr;
       }
     }
 
@@ -184,9 +278,11 @@ export class InstagramScraper {
     params: Record<string, string | boolean>,
     headers: Record<string, string>,
     requestState: { count: number },
-    getCollectedCount: () => number
+    getCollectedCount: () => number,
+    signal?: AbortSignal
   ): Promise<any> {
     for (let attempt = 0; attempt <= MAX_PAGE_RETRIES; attempt++) {
+      this.throwIfAborted(signal);
       try {
         if (requestState.count > 0) {
           await new Promise((resolve) => setTimeout(resolve, REQUEST_PACING_MS));
@@ -197,6 +293,7 @@ export class InstagramScraper {
           params,
           headers,
           timeout: 15000,
+          signal,
         });
 
         const data = res.data;
@@ -210,8 +307,9 @@ export class InstagramScraper {
             textLower.includes('login')
           ) {
             const loginErr: any = new Error(
-              'Инстаграм ограничил публичный доступ к этой публикации (требует вход в аккаунт). ' +
-                'Чтобы бот мог собирать комментарии из Instagram, укажите INSTAGRAM_SESSION_ID в файле .env.'
+              this.buildAuthGuidance(
+                'Инстаграм ограничил доступ к этой публикации (требуется вход в аккаунт).'
+              )
             );
             loginErr.isNonRetryable = true;
             throw loginErr;
@@ -222,10 +320,22 @@ export class InstagramScraper {
         }
 
         if (data.status === 'fail') {
+          const softBlock = this.detectSoftBlock(data);
+          if (softBlock) {
+            const blockErr: any = new Error(
+              `Инстаграм временно ограничил активность или запросил проверку (${softBlock}). ` +
+                'Повторы остановлены, чтобы не рисковать блокировкой аккаунта. Попробуйте позже.'
+            );
+            blockErr.isNonRetryable = true;
+            blockErr.status = 429;
+            throw blockErr;
+          }
+
           const msgLower = String(data.message || '').toLowerCase();
           const failErr: any = new Error(
-            `Инстаграм отклонил публичный запрос (${data.message || 'требуется авторизация'}). ` +
-              `Укажите INSTAGRAM_SESSION_ID в файле .env.`
+            this.buildAuthGuidance(
+              `Инстаграм отклонил запрос (${data.message || 'требуется авторизация'}).`
+            )
           );
           if (
             data.require_login ||
@@ -240,12 +350,28 @@ export class InstagramScraper {
 
         return data;
       } catch (err: any) {
+        if (err?.name === 'AbortError' || err?.name === 'CanceledError' || signal?.aborted) {
+          this.throwIfAborted(signal);
+        }
+
         const status = err?.response?.status || err?.status;
+        const softBlock = this.detectSoftBlock(err?.response?.data);
+        if (softBlock) {
+          const blockErr: any = new Error(
+            `Инстаграм временно ограничил активность или запросил проверку (${softBlock}). ` +
+              'Повторы остановлены, чтобы не рисковать блокировкой аккаунта. Попробуйте позже.'
+          );
+          blockErr.isNonRetryable = true;
+          blockErr.status = status || 429;
+          throw blockErr;
+        }
 
         // Fail fast на HTTP 400 / 401 / 403 / 404 и явных non-retryable ошибках
         if (status === 400 || status === 401 || status === 403) {
           const authErr: any = new Error(
-            `Инстаграм ограничил публичный доступ к этой публикации (HTTP ${status}). Укажите INSTAGRAM_SESSION_ID в .env для авторизованного сбора.`
+            this.buildAuthGuidance(
+              `Инстаграм ограничил доступ к этой публикации (HTTP ${status}).`
+            )
           );
           authErr.status = status;
           authErr.isNonRetryable = true;
@@ -265,7 +391,9 @@ export class InstagramScraper {
 
         if (attempt < MAX_PAGE_RETRIES) {
           const retryNumber = attempt + 1;
-          const backoff = 1500 * Math.pow(2, attempt);
+          const retryAfterMs = this.parseRetryAfterMs(err?.response?.headers);
+          const backoff =
+            retryAfterMs !== null ? retryAfterMs : 1500 * Math.pow(2, attempt);
           console.warn(
             `[Instagram] Ошибка при сборе комментариев (${err?.message || err}). Повтор ${retryNumber}/${MAX_PAGE_RETRIES} через ${backoff}мс...`
           );
@@ -273,23 +401,34 @@ export class InstagramScraper {
           continue;
         }
 
-        throw new Error(
+        const finalErr: any = new Error(
           `Сбор комментариев Instagram прерван из-за сетевой ошибки после ${MAX_PAGE_RETRIES} попыток: ${err?.message || err}. Собрано ${getCollectedCount()} шт.`
         );
+        if (status !== undefined) {
+          finalErr.status = status;
+        }
+        throw finalErr;
       }
     }
   }
 
-  private mapComment(item: any, isReply: boolean): RawComment {
+  private mapComment(
+    item: any,
+    isReply: boolean,
+    baseNow: number = Date.now(),
+    fallbackIndex: number = 0
+  ): RawComment {
     const user = item?.user || {};
-    const userId = String(user.pk || user.id || user.username || 'unknown_ig_user');
-    const username = user.username || 'Пользователь Instagram';
-    const profileUrl = user.username ? `https://www.instagram.com/${user.username}/` : '';
-    const text = item?.text || '';
-    const createdAt = item?.created_at ? new Date(item.created_at * 1000) : new Date();
     const rawId = item?.pk ?? item?.id;
     const commentId =
       rawId !== undefined && rawId !== null && rawId !== '' ? String(rawId) : undefined;
+    const userId = String(
+      user.pk || user.id || user.username || `unknown_ig_user:${commentId ?? fallbackIndex}`
+    );
+    const username = user.username || 'Пользователь Instagram';
+    const profileUrl = user.username ? `https://www.instagram.com/${user.username}/` : '';
+    const text = item?.text || '';
+    const createdAt = this.parseCreatedAt(item?.created_at, baseNow);
 
     return {
       userId,
@@ -338,13 +477,16 @@ export class InstagramScraper {
     headers: Record<string, string>,
     requestState: { count: number },
     comments: RawComment[],
-    seenCommentIds: Set<string>
+    seenCommentIds: Set<string>,
+    baseNow: number,
+    signal?: AbortSignal
   ): Promise<void> {
     const seenChildCursors = new Set<string>();
     let childCursor: { cursor: string; paramName: 'max_id' | 'min_id' } | null = null;
     let hasMoreChildren = true;
 
     while (hasMoreChildren) {
+      this.throwIfAborted(signal);
       const childUrl = `https://www.instagram.com/api/v1/media/${mediaId}/comments/${parentPk}/child_comments/`;
       const childParams: Record<string, string | boolean> = {};
       if (childCursor) {
@@ -358,9 +500,13 @@ export class InstagramScraper {
           childParams,
           headers,
           requestState,
-          () => comments.length
+          () => comments.length,
+          signal
         );
       } catch (childErr: any) {
+        if (childErr?.name === 'AbortError' || signal?.aborted) {
+          throw childErr;
+        }
         if (childErr?.status === 404) {
           console.warn(
             `[Instagram] Ветка ответов комментария ${parentPk} не найдена (HTTP 404), пропуск.`
@@ -377,7 +523,11 @@ export class InstagramScraper {
       }
 
       for (const child of childItems) {
-        this.appendUniqueComment(this.mapComment(child, true), comments, seenCommentIds);
+        this.appendUniqueComment(
+          this.mapComment(child, true, baseNow, comments.length),
+          comments,
+          seenCommentIds
+        );
       }
 
       const nextChild = this.selectNextCursor(
@@ -418,7 +568,8 @@ export class InstagramScraper {
    * Выкачивает комментарии к публикации Instagram по чистому HTTPS без запуска браузера
    */
   public async fetchComments(url: string, options: ScrapingOptions): Promise<RawComment[]> {
-    const shortcode = await this.resolveShortcode(url);
+    const baseNow = Date.now();
+    const shortcode = await this.resolveShortcode(url, options.signal);
     if (!shortcode) {
       throw new Error(
         'Не удалось распознать ссылку Instagram. Поддерживаются ссылки вида instagram.com/p/..., instagram.com/reel/... или instagram.com/share/...'
@@ -436,6 +587,7 @@ export class InstagramScraper {
     let hasMore = true;
 
     while (hasMore) {
+      this.throwIfAborted(options.signal);
       const apiUrl = `https://www.instagram.com/api/v1/media/${mediaId}/comments/`;
       const params: Record<string, string | boolean> = {
         can_support_threading: true,
@@ -449,7 +601,8 @@ export class InstagramScraper {
         params,
         headers,
         requestState,
-        () => comments.length
+        () => comments.length,
+        options.signal
       );
 
       const items = data?.comments || [];
@@ -459,7 +612,11 @@ export class InstagramScraper {
       }
 
       for (const item of items) {
-        this.appendUniqueComment(this.mapComment(item, false), comments, seenCommentIds);
+        this.appendUniqueComment(
+          this.mapComment(item, false, baseNow, comments.length),
+          comments,
+          seenCommentIds
+        );
 
         if (options.includeReplies) {
           const inlineChildren = Array.isArray(item.child_comments)
@@ -469,19 +626,31 @@ export class InstagramScraper {
             : [];
 
           for (const child of inlineChildren) {
-            this.appendUniqueComment(this.mapComment(child, true), comments, seenCommentIds);
+            this.appendUniqueComment(
+              this.mapComment(child, true, baseNow, comments.length),
+              comments,
+              seenCommentIds
+            );
           }
 
           const parentPk = item.pk ?? item.id;
           const totalChildCount = Number(item.child_comment_count || 0);
-          if (parentPk && totalChildCount > inlineChildren.length) {
+          const hasChildPaginationFlag = Boolean(
+            item.has_more_tail_child_comments ||
+              item.has_more_head_child_comments ||
+              item.next_max_child_cursor ||
+              item.next_min_child_cursor
+          );
+          if (parentPk && (totalChildCount > inlineChildren.length || hasChildPaginationFlag)) {
             await this.fetchChildComments(
               mediaId,
               String(parentPk),
               headers,
               requestState,
               comments,
-              seenCommentIds
+              seenCommentIds,
+              baseNow,
+              options.signal
             );
           }
         }

@@ -30,6 +30,8 @@ export interface ScrapingOptions {
   keywordMatchType?: KeywordMatchType;
   /** Функция для оповещения о прогрессе сбора */
   onProgress?: (count: number) => Promise<void> | void;
+  /** Сигнал отмены (например, по таймауту сбора) */
+  signal?: AbortSignal;
 }
 
 export interface ContestParticipant {

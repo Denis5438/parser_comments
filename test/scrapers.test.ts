@@ -173,6 +173,16 @@ assert.ok(Math.abs(diffMin - 10) < 0.1, 'Разница должна соста�
 
 console.log('✅ Тест 2 пройден: YouTube videoId и точные даты комментариев парсятся корректно');
 
+// Дополнительные регрессии YouTube: вчера/yesterday, "2024 г.", /embed/videoseries
+assert.strictEqual(youtubeScraper.extractVideoId('https://www.youtube.com/embed/videoseries?list=PL1234567890'), null);
+const fixedNow = new Date('2026-12-19T12:00:00Z').getTime();
+const yestRu = parseCommentDate(undefined, 'вчера', fixedNow);
+assert.ok(Math.abs((fixedNow - yestRu.getTime()) - 86400 * 1000) < 1000, '"вчера" должно быть -1 день');
+const yestEn = parseCommentDate(undefined, 'yesterday', fixedNow);
+assert.ok(Math.abs((fixedNow - yestEn.getTime()) - 86400 * 1000) < 1000, '"yesterday" должно быть -1 день');
+const absYear = parseCommentDate(undefined, '2024 г.', fixedNow);
+assert.ok(absYear.getFullYear() >= 2024, '"2024 г." не должно вычитать 2024 года');
+
 // =========================================================================
 // 3. VK URL PARSER
 // =========================================================================
@@ -192,6 +202,9 @@ assert.deepStrictEqual(vkZVideo, { type: 'video', ownerId: -123456, itemId: 5556
 
 const vkFeedWall = vkScraper.parseUrl('https://vk.com/feed?w=wall100_200');
 assert.deepStrictEqual(vkFeedWall, { type: 'wall', ownerId: 100, itemId: 200 });
+
+assert.strictEqual(vkScraper.parseUrl('https://evil.com/wall-123456_789'), null);
+assert.strictEqual(vkScraper.parseUrl('https://vk.com/feed?w=notwall-123456_789'), null);
 
 console.log('✅ Тест 3 пройден: VK URL парсер корректно распознает wall, video, clip и ?z= ссылки');
 
