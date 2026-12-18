@@ -1,9 +1,11 @@
 import assert from 'node:assert';
+import axios from 'axios';
 import { instagramScraper } from '../src/services/instagram.js';
 import { youtubeScraper, parseCommentDate } from '../src/services/youtube.js';
 import { vkScraper } from '../src/services/vk.js';
+import { dzenScraper } from '../src/services/dzen.js';
 
-console.log('🧪 Запуск тестов Scrapers (Instagram, YouTube, VK)...');
+console.log('🧪 Запуск тестов Scrapers (Instagram, YouTube, VK, Dzen)...');
 
 // =========================================================================
 // 1. INSTAGRAM SHORTCODE & REELS PARSING (Defect 1.4)
@@ -193,4 +195,105 @@ assert.deepStrictEqual(vkFeedWall, { type: 'wall', ownerId: 100, itemId: 200 });
 
 console.log('✅ Тест 3 пройден: VK URL парсер корректно распознает wall, video, clip и ?z= ссылки');
 
-console.log('\n🎉 ВСЕ ТЕСТЫ SCRAPERS УСПЕШНО ПРОЙДЕНЫ!');
+// =========================================================================
+// 4. DZEN SCRAPER (UA fallback, child thread isolation, SmartCaptcha fail-fast)
+// =========================================================================
+async function runDzenTests() {
+  console.log('\n--- Тест 4: DzenScraper (fallback UA, пропуск сбойной ветки, fail-fast SmartCaptcha) ---');
+  const origGet = axios.get.bind(axios);
+
+  try {
+    // 4a. Fallback с Googlebot (SmartCaptcha) на браузерный User-Agent
+    let pageCalls = 0;
+    (axios as any).get = async (url: string, opts: any) => {
+      pageCalls++;
+      const ua = String(opts?.headers?.['User-Agent'] || '');
+      if (ua.includes('Googlebot')) {
+        return { data: '<html>SmartCaptcha Вы не робот</html>' };
+      }
+      return {
+        data: '<meta property="zen_object_id" content="5c89fa55b48e4700af8e4b6d:6b1d46072ffe9a421ef957b5"/>',
+      };
+    };
+
+    const meta = await dzenScraper.extractPublicationMetadata('https://dzen.ru/a/ax1GBy_-mkIe-Ve1');
+    assert.deepStrictEqual(meta, {
+      documentId: 'native:6b1d46072ffe9a421ef957b5',
+      publicationPublisherId: '5c89fa55b48e4700af8e4b6d',
+    });
+    assert.strictEqual(pageCalls, 2, 'Ожидался fallback на второй User-Agent');
+
+    // 4b. Сбой 502 в одной ветке child-comments не роняет весь сбор
+    const childAttempts: Record<string, number> = {};
+    (axios as any).get = async (url: string, opts: any) => {
+      if (url.includes('/api/comments/v2/root-comments')) {
+        return {
+          data: {
+            hasMore: false,
+            items: [
+              { entityData: { id: 1, authorUid: 'u1', text: 'Первый', createdTs: 1000 } },
+              { entityData: { id: 2, authorUid: 'u2', text: 'Второй', createdTs: 2000 } },
+            ],
+            usersById: { u1: { name: 'A' }, u2: { name: 'B' } },
+            metaByCommentId: {
+              '1': { childrenCount: 1 },
+              '2': { childrenCount: 1 },
+            },
+          },
+        };
+      }
+      if (url.includes('/api/comments/v2/child-comments')) {
+        const rootId = String(opts?.params?.rootCommentId);
+        childAttempts[rootId] = (childAttempts[rootId] || 0) + 1;
+        if (rootId === '1') {
+          const err: any = new Error('Bad Gateway');
+          err.response = { status: 502 };
+          throw err;
+        }
+        return {
+          data: {
+            hasMore: false,
+            items: [{ entityData: { id: 20, authorUid: 'u3', text: 'Ответ', createdTs: 3000 } }],
+            usersById: { u3: { name: 'C' } },
+          },
+        };
+      }
+      return {
+        data: '<meta property="zen_object_id" content="5c89fa55b48e4700af8e4b6d:6b1d46072ffe9a421ef957b5"/>',
+      };
+    };
+
+    const partial = await dzenScraper.fetchComments('https://dzen.ru/a/ax1GBy_-mkIe-Ve1', {
+      includeReplies: true,
+    });
+    assert.strictEqual(partial.length, 3, 'Должны сохраниться 2 основных комментария + 1 ответ из рабочей ветки');
+
+    // 4c. SmartCaptcha в API должна сразу завершаться fail-fast без повторных попыток
+    let captchaApiCalls = 0;
+    (axios as any).get = async (url: string) => {
+      if (url.includes('/api/comments/v2/root-comments')) {
+        captchaApiCalls++;
+        return { data: '<html>showcaptcha SmartCaptcha</html>' };
+      }
+      return {
+        data: '<meta property="zen_object_id" content="5c89fa55b48e4700af8e4b6d:6b1d46072ffe9a421ef957b5"/>',
+      };
+    };
+
+    await assert.rejects(
+      () => dzenScraper.fetchComments('https://dzen.ru/a/ax1GBy_-mkIe-Ve1', { includeReplies: true }),
+      (err: any) => Boolean(err?.isSmartCaptcha && err?.status === 403)
+    );
+    assert.strictEqual(captchaApiCalls, 1, 'При SmartCaptcha не должно быть лишних ретраев');
+  } finally {
+    (axios as any).get = origGet;
+  }
+
+  console.log('✅ Тест 4 пройден: DzenScraper корректно делает UA fallback, изолирует сбойную ветку и делает fail-fast на SmartCaptcha');
+  console.log('\n🎉 ВСЕ ТЕСТЫ SCRAPERS УСПЕШНО ПРОЙДЕНЫ!');
+}
+
+runDzenTests().catch((err) => {
+  console.error('❌ Ошибка в тестах DzenScraper:', err);
+  process.exit(1);
+});

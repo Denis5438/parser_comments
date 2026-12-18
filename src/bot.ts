@@ -360,6 +360,17 @@ function buildScrapeErrorMessage(error: any, scrapedPlatform: Platform): string 
   }
 
   if (
+    scrapedPlatform === 'dzen' &&
+    (error?.isSmartCaptcha || lowerMessage.includes('smartcaptcha') || httpStatus === 403)
+  ) {
+    return (
+      '🛡 <b>Дзен ограничил доступ проверкой SmartCaptcha (HTTP 403) с IP-адреса сервера.</b>\n\n' +
+      'Подождите несколько минут и повторите попытку сбора.' +
+      (rawMessage ? `\n\n<i>Детали: ${escapeAndCapHtml(rawMessage, 300, 900)}</i>` : '')
+    );
+  }
+
+  if (
     is429 ||
     (scrapedPlatform === 'vk' && (errorCode === 6 || errorCode === 'TOO_MANY'))
   ) {
@@ -451,9 +462,23 @@ export function createBot(): Bot {
 
   const bot = new Bot(config.telegramBotToken || 'DUMMY_TOKEN_FOR_BUILD');
 
-  // Глобальный обработчик ошибок (чтобы бот НИКОГДА не падал)
-  bot.catch((err: any) => {
-    console.error('[GrammY] Перехвачена ошибка в обработчике:', err.error?.message || err?.message || err);
+  // Глобальный обработчик ошибок (чтобы бот НИКОГДА не падал и не молчал без следа)
+  bot.catch(async (err: any) => {
+    const inner = err?.error || err;
+    const msg = String(inner?.description || inner?.message || inner || '');
+    console.error('[GrammY] Перехвачена ошибка в обработчике:', msg);
+
+    const chatId = err?.ctx?.chat?.id;
+    const isUnreachable =
+      /bot was blocked|chat not found|user is deactivated|forbidden/i.test(msg);
+    if (chatId && !isUnreachable && err?.ctx?.api) {
+      try {
+        await err.ctx.api.sendMessage(
+          chatId,
+          '⚠️ Произошла внутренняя ошибка при обработке сообщения. Попробуйте повторить через минуту.'
+        );
+      } catch {}
+    }
   });
 
   // Безопасный ответ на callback_query
@@ -600,10 +625,18 @@ export function createBot(): Bot {
 
   async function sendSettingsMenu(ctx: any, session: UserSession) {
     const { text, keyboard } = buildSettingsView(session);
-    await replyHtmlSafe(ctx, text, {
-      reply_markup: keyboard,
-      link_preview_options: { is_disabled: true },
-    });
+    try {
+      await replyHtmlSafe(ctx, text, {
+        reply_markup: keyboard,
+        link_preview_options: { is_disabled: true },
+      });
+    } catch (err: any) {
+      console.error(
+        `[BOT] Ошибка отправки меню настроек (chat=${ctx.chat?.id}, platform=${session.platform}):`,
+        err?.description || err?.message || err
+      );
+      throw err;
+    }
   }
 
   async function updateSettingsMessage(ctx: any, session: UserSession) {
